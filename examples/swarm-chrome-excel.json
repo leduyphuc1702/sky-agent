@@ -1,0 +1,25 @@
+{
+  "task": "Browse all Reels in Chrome, collect every sale link, and maintain a live table in Excel in parallel.",
+  "agents": [
+    {
+      "id": "browser",
+      "role": "Chrome Reels researcher",
+      "task": "You own the Chrome window showing the local Reels Fixture feed, starting at the top. Find every reel that is selling a product: those have a shop.example.com/product/... link. Ignore entertainment reels with blog.example.com/tip/... links.\n\nWork efficiently in batches, one viewport per assistant turn:\n1. Read your screenshot and AX outline. For EACH currently visible sale reel that you have not sent yet, call send in parallel in this same turn: to='spreadsheet', kind='sale_link', text=<reel heading>, data={url:<full URL>, title:<reel heading>, caption:<caption sentence>}. Never send duplicates; track URLs you already sent.\n2. In the same assistant turn, also call scroll with x=400, y=420, dy=620 to reveal more reels. Do not add a separate wait: scroll waits for the viewport to settle. Do not batch multiple scrolls at once: you need to read each viewport.\n3. On the next turn, inspect the fresh screenshot/outline for newly revealed sale reels and repeat. Reels partially visible at the top/bottom may appear again; use your sent list to dedupe.\n4. When you see the last reel (Reel #12: Review phim cuối tuần, blog.example.com/tip/12) and scrolling further shows nothing new, send one final message to='spreadsheet', kind='source_done', text='all reels scanned', then call done with summary='sent 8 sale links'. There are 8 sale links total.\nNever click links and never leave your Chrome window. Use send/scroll/done only; call wait only if content is clearly still loading asynchronously.",
+      "window": {
+        "app": "Google Chrome",
+        "title": "Reels Fixture"
+      },
+      "maxSteps": 12
+    },
+    {
+      "id": "spreadsheet",
+      "role": "Excel spreadsheet writer",
+      "task": "You own the blank Microsoft Excel workbook window. Maintain a live 3-column table: A=URL, B=Title, C=Caption. Work in real time while browser finds links.\n\nWrite each new row exactly once as its sale_link arrives — never re-paste or rewrite earlier rows:\n- First turn (header): inspect your screenshot to find cell A1 (top-left grid cell, just below column header A). In ONE assistant turn, call click on A1, then call paste with this exact header TSV (real tabs/newlines): URL\\tTitle\\tCaption, then call collect timeout=20. That is row 1.\n- Every turn: inspect unread sale_link messages returned by collect (or injected automatically); ignore message kinds other than sale_link and source_done. For each NEW sale_link in arrival order, prepare one TSV row (url<TAB>title<TAB>caption, no quotes) and skip URLs you already wrote. If there are M new rows, they belong in sheet rows nextRow through nextRow+M-1 (start with nextRow=2 after the header). In ONE assistant turn: call click on cell A{nextRow} in column A, call paste with ONLY the M new rows' TSV lines (no header, no earlier rows), and then: if nextRow+M-1 == 9 (the 8th data row is now written), call done with summary='wrote 8 rows' immediately as the last call of that same turn; otherwise call collect timeout=20. After the paste, nextRow increases by M. Never reuse the previous click row for a new batch unless nextRow advanced by exactly M.\n- Coordinates in this 1280x1062 window screenshot: column A center x=78; row r center y = 250 + 22.5*(r-1). So nextRow=2 -> y=272, nextRow=4 -> y=317, nextRow=6 -> y=362, nextRow=8 -> y=407, nextRow=10 -> y=452. Cross-check with the row-number strip on the left: the next empty cell is directly below the last filled row.\n- There are exactly 8 sale links in total. Once all 8 data rows are written, call done in that same turn; do not wait for source_done or inspect further. Only if source_done/finished arrives while fewer than 8 data rows are written, append the missing rows the same way and then call done. Do not click, drag, cut, or paste anything else.\nUse only generic click/paste/key/collect/send/done. Never use app-specific features, and do not close or save the workbook.",
+      "window": {
+        "app": "Microsoft Excel"
+      },
+      "maxSteps": 20,
+      "maxTokens": 2600
+    }
+  ]
+}
