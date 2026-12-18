@@ -26,6 +26,113 @@ enum HarnessRunner {
         arguments.contains("--ax-state")
     }
 
+    static func shouldRunAXOutline(arguments: [String]) -> Bool {
+        arguments.contains("--ax-outline")
+    }
+
+    /// Read-only: print the model's screen context for the frontmost window
+    /// with timings, plus how `open` would resolve each extra argument:
+    /// `SkyAgent --ax-outline Safari youtube.com`.
+    static func runAXOutline(arguments: [String]) {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        let a11y = AccessibilityService.shared
+        print("AX_OUTLINE trusted=\(a11y.isTrusted) targetPID=\(a11y.targetPID ?? -1)")
+        print(AgentRuntime.openWindowsLine())
+        if let mapping = ScreenCaptureService.expectedCoordinateMapping() {
+            for pass in 1...2 {
+                let started = Date()
+                let outline = a11y.contextSummary(mapping: mapping)
+                let outlineTime = Date().timeIntervalSince(started)
+                let digestStarted = Date()
+                let digest = a11y.stateDigest()
+                let digestTime = Date().timeIntervalSince(digestStarted)
+                print(String(format: "PASS %d outline=%.3fs chars=%d digest=%.3fs %@", pass, outlineTime, outline?.count ?? 0, digestTime, digest ?? "nil"))
+                if pass == 2 { print(outline ?? "(nil)") }
+            }
+        }
+        if let index = arguments.firstIndex(of: "--ax-outline") {
+            for target in arguments[(index + 1)...] where !target.hasPrefix("-") {
+                let resolved = AgentActionExecutor.explicitURL(from: target)?.absoluteString
+                    ?? AgentActionExecutor.applicationURL(named: target)?.path
+                    ?? AgentActionExecutor.domainURL(from: target)?.absoluteString
+                    ?? "NOT FOUND"
+                print("OPEN \(target) -> \(resolved)")
+            }
+        }
+        exit(0)
+    }
+
+    static func shouldRunComposerLayout(arguments: [String]) -> Bool {
+        arguments.contains("--composer-layout")
+    }
+
+    /// Lay out the composer in an invisible panel, type into it, and print the
+    /// geometry of the glass, editor and panel after each step.
+    static func runComposerLayout() {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        let model = AppModel()
+        let controller = ComposerPanelController(model: model)
+        controller.configure()
+        model.composer.form = .expanded
+        controller.panel.alphaValue = 0
+        controller.panel.orderFrontRegardless()
+
+        func pump(_ seconds: TimeInterval = 0.4) {
+            RunLoop.main.run(until: Date().addingTimeInterval(seconds))
+            controller.panel.contentView?.layoutSubtreeIfNeeded()
+        }
+        func scrollView(in view: NSView) -> NSScrollView? {
+            if let scroll = view as? NSScrollView { return scroll }
+            for sub in view.subviews { if let found = scrollView(in: sub) { return found } }
+            return nil
+        }
+        // SKY_SNAPSHOT_DIR=/tmp/x briefly shows the panel and captures it per step.
+        let snapshotDir = ProcessInfo.processInfo.environment["SKY_SNAPSHOT_DIR"]
+        if snapshotDir != nil { controller.panel.alphaValue = 1 }
+        func report(_ label: String) {
+            pump()
+            let panel = controller.panel
+            let host = panel.contentView!
+            if let snapshotDir {
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+                process.arguments = ["-x", "-o", "-l\(panel.windowNumber)", "\(snapshotDir)/\(label).png"]
+                try? process.run()
+                process.waitUntilExit()
+            }
+            guard let scroll = scrollView(in: host), let text = scroll.documentView else {
+                print("\(label): no editor")
+                return
+            }
+            let scrollInHost = scroll.convert(scroll.bounds, to: host)
+            let textInHost = text.convert(text.bounds, to: host)
+            print(String(
+                format: "%@ panel=%.0fx%.0f host=%.0fx%.0f editor=(y%.0f h%.0f) text=(y%.0f h%.0f) clips=%d",
+                label, panel.frame.width, panel.frame.height, host.frame.width, host.frame.height,
+                scrollInHost.minY, scrollInHost.height, textInHost.minY, textInHost.height,
+                scroll.contentView.clipsToBounds ? 1 : 0
+            ))
+        }
+
+        report("empty")
+        guard let editor = scrollView(in: controller.panel.contentView!)?.documentView as? NSTextView else { exit(1) }
+        controller.panel.makeFirstResponder(editor)
+        for (index, line) in ["4", "23", "34", "#@%", "five", "six", "seven"].enumerated() {
+            if index > 0 { editor.insertNewlineIgnoringFieldEditor(nil) }
+            editor.insertText(line, replacementRange: editor.selectedRange())
+            report("lines=\(index + 1)")
+        }
+        editor.insertText(String(repeating: "long words wrap ", count: 12), replacementRange: editor.selectedRange())
+        report("wrapped")
+        controller.panel.resignKey()
+        pump()
+        print("after resignKey form=\(model.composer.form) draftChars=\(model.composer.text.count)")
+        report("collapsed")
+        exit(0)
+    }
+
     static func shouldRunSwarm(arguments: [String]) -> Bool {
         arguments.contains("--run-swarm")
     }

@@ -113,5 +113,5 @@ nonisolated struct OnboardingCopy {
     static let continueWithoutVoice = "Continue without voice"
 
     static let finishTitle = "SkyAgent is ready"
-    static let finishSubtitle = "You can change this shortcut later in settings."
+    static let finishSubtitle = "Press ⌥Space anywhere to call SkyAgent, ⌘⇧. to stop it."
 }

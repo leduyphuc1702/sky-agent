@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Carbon
 import CoreGraphics
 import Foundation
 import QuartzCore
@@ -9,17 +10,20 @@ enum AgentActionError: LocalizedError {
     case missingText
     case invalidKey(String)
     case eventCreationFailed
+    case notFound(String)
 
     var errorDescription: String? {
         switch self {
         case .missingCoordinate:
             return "The action is missing x/y coordinates."
         case .missingText:
-            return "The type action is missing text."
+            return "The action is missing text."
         case .invalidKey(let key):
             return "Unknown key: \(key)"
         case .eventCreationFailed:
             return "Could not create a system input event."
+        case .notFound(let target):
+            return "Could not find an app, file or URL named \"\(target)\". Try the exact app name, a full URL, or Spotlight (cmd+space)."
         }
     }
 }
@@ -71,6 +75,10 @@ final class AgentActionExecutor {
         case .done:
             return AgentActionOutcome(detail: call.summary ?? "Done")
 
+        case .remember:
+            // Stored by AgentRuntime; nothing to do on screen.
+            return AgentActionOutcome(detail: "Remembered")
+
         case .wait:
             ensureCursorShown()
             let seconds = min(max(call.seconds ?? 0.5, 0.1), 5.0)
@@ -81,13 +89,53 @@ final class AgentActionExecutor {
             }
             return AgentActionOutcome(detail: "Waited \(String(format: "%.1f", seconds))s")
 
+        case .open:
+            guard let target = call.text?.trimmingCharacters(in: .whitespacesAndNewlines), !target.isEmpty else {
+                throw AgentActionError.missingText
+            }
+            clickFocus = nil
+            pendingFocusWait = false
+            return try await open(target, inApp: call.app, isInterrupted: interrupted)
+
+        case .highlight:
+            let start = try point(x: call.x, y: call.y, mapping: mapping)
+            let label = call.text?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if call.x2 != nil || call.y2 != nil {
+                let end = try point(x: call.x2, y: call.y2, mapping: mapping)
+                ScreenAnnotationOverlay.shared.box(from: start, to: end, label: label)
+            } else {
+                ScreenAnnotationOverlay.shared.ring(around: start, label: label)
+            }
+            let what = (label?.isEmpty ?? true) ? "" : " \"\(label!)\""
+            return AgentActionOutcome(detail: "Highlighted\(what) at (\(Int(start.x)), \(Int(start.y))) for the user")
+
+        case .readClipboard:
+            // Apps write the pasteboard asynchronously after cmd+c; wait for
+            // a copy issued moments ago to land instead of reading stale text.
+            if let copy = pendingCopy, Date().timeIntervalSince(copy.at) < 3 {
+                for _ in 0..<60 where NSPasteboard.general.changeCount == copy.changeCount {
+                    if interrupted() { return AgentActionOutcome(interrupted: true, detail: "Interrupted while waiting for the copy") }
+                    try? await Task.sleep(for: .milliseconds(25))
+                }
+            }
+            pendingCopy = nil
+            let text = NSPasteboard.general.string(forType: .string) ?? ""
+            guard !text.isEmpty else {
+                return AgentActionOutcome(detail: "Clipboard has no text.")
+            }
+            let limit = 12_000
+            let clipped = text.count > limit
+                ? String(text.prefix(limit)) + "\n…[\(text.count - limit) more characters truncated]"
+                : text
+            return AgentActionOutcome(detail: clipped)
+
         case .click, .doubleClick, .rightClick:
             let target = try point(x: call.x, y: call.y, mapping: mapping)
             let modifiers = try parseModifiers(call.modifiers ?? [])
             clickFocus = nil
             pendingFocusWait = false
             ensureCursorShown()
-            let glide = fastBatch ? 0.10 : 0.34
+            let glide = glideDuration(to: target, maximum: fastBatch ? 0.10 : 0.22)
             guard await moveCursor(to: target, duration: glide, isInterrupted: isInterrupted) else {
                 return AgentActionOutcome(interrupted: true, detail: "Interrupted while moving")
             }
@@ -174,7 +222,7 @@ final class AgentActionExecutor {
         case .move:
             let target = try point(x: call.x, y: call.y, mapping: mapping)
             ensureCursorShown()
-            guard await moveCursor(to: target, duration: 0.34, isInterrupted: isInterrupted) else {
+            guard await moveCursor(to: target, duration: glideDuration(to: target, maximum: 0.22), isInterrupted: isInterrupted) else {
                 return AgentActionOutcome(interrupted: true, detail: "Interrupted while moving")
             }
             return AgentActionOutcome(detail: "Moved pointer to (\(Int(target.x)), \(Int(target.y)))")
@@ -186,7 +234,7 @@ final class AgentActionExecutor {
             clickFocus = nil
             pendingFocusWait = false
             ensureCursorShown()
-            guard await moveCursor(to: start, duration: 0.32, isInterrupted: isInterrupted) else {
+            guard await moveCursor(to: start, duration: glideDuration(to: start, maximum: 0.2), isInterrupted: isInterrupted) else {
                 return AgentActionOutcome(interrupted: true, detail: "Interrupted while moving to drag start")
             }
             let heldFlags = pressModifiers(modifiers)
@@ -222,7 +270,7 @@ final class AgentActionExecutor {
         case .hold:
             let target = try point(x: call.x, y: call.y, mapping: mapping)
             ensureCursorShown()
-            guard await moveCursor(to: target, duration: 0.28, isInterrupted: isInterrupted) else {
+            guard await moveCursor(to: target, duration: glideDuration(to: target, maximum: 0.18), isInterrupted: isInterrupted) else {
                 return AgentActionOutcome(interrupted: true, detail: "Interrupted while moving to hold")
             }
             cursor.pulse(at: target)
@@ -250,7 +298,7 @@ final class AgentActionExecutor {
         case .scroll:
             let target = try point(x: call.x, y: call.y, mapping: mapping)
             ensureCursorShown()
-            guard await moveCursor(to: target, duration: 0.28, isInterrupted: isInterrupted) else {
+            guard await moveCursor(to: target, duration: glideDuration(to: target, maximum: 0.18), isInterrupted: isInterrupted) else {
                 return AgentActionOutcome(interrupted: true, detail: "Interrupted while moving to scroll")
             }
             cursor.pulse(at: target)
@@ -260,7 +308,7 @@ final class AgentActionExecutor {
             var dy = call.dy ?? 0
             if abs(dy) < 1 { dy = dy >= 0 ? 80 : -80 }
             let distance = abs(dy)
-            let duration = min(max(distance / 1100.0, 0.22), 1.8)
+            let duration = min(max(distance / 1500.0, 0.18), 1.2)
             let started = CACurrentMediaTime()
             var sent = 0.0
             while true {
@@ -317,6 +365,7 @@ final class AgentActionExecutor {
             // Local Accessibility fast path: append directly to the focused
             // text field/area when it exposes a settable AXValue.
             if accessibility.isTrusted,
+               !Self.disableAXTyping,
                let front = accessibility.frontmostPID,
                front != accessibility.ownPID,
                let focused = target,
@@ -363,19 +412,43 @@ final class AgentActionExecutor {
                 }
             }
 
+            // Long runs between line breaks are pasted (clipboard restored
+            // afterwards); short ones are typed key by key. "\n" stays Return.
+            // An input method (Vietnamese Telex, Pinyin, …) rewrites synthetic
+            // keystrokes (Telex turns "newer" into Vietnamese), so with one
+            // active every run is pasted.
+            let threshold = Self.inputMethodActive() ? 1 : Self.pasteThreshold
             var typed = 0
-            for character in text {
-                if interrupted() {
-                    return AgentActionOutcome(interrupted: true, detail: "Interrupted after typing \(typed) characters")
-                }
-                if character == "\n" || character == "\r" {
+            var pasted = false
+            let lines = text.split(omittingEmptySubsequences: false, whereSeparator: { $0 == "\n" || $0 == "\r" })
+            for (index, line) in lines.enumerated() {
+                if index > 0 {
+                    if interrupted() {
+                        return AgentActionOutcome(interrupted: true, detail: "Interrupted after typing \(typed) characters")
+                    }
                     postKey(code: Self.keyCode("return")!, flags: [])
-                } else {
-                    postUnicodeCharacter(character)
+                    typed += 1
+                    try? await Task.sleep(for: .milliseconds(3))
                 }
-                typed += 1
-                try? await Task.sleep(for: .milliseconds(6))
+                if line.count >= threshold {
+                    if interrupted() {
+                        return AgentActionOutcome(interrupted: true, detail: "Interrupted after typing \(typed) characters")
+                    }
+                    await paste(String(line))
+                    typed += line.count
+                    pasted = true
+                    continue
+                }
+                for character in line {
+                    if interrupted() {
+                        return AgentActionOutcome(interrupted: true, detail: "Interrupted after typing \(typed) characters")
+                    }
+                    postUnicodeCharacter(character)
+                    typed += 1
+                    try? await Task.sleep(for: .milliseconds(3))
+                }
             }
+            if pasted { scheduleClipboardRestore() }
             let changed: Bool?
             if fastBatch {
                 try? await Task.sleep(for: .milliseconds(30))
@@ -394,6 +467,14 @@ final class AgentActionExecutor {
                 .flatMap { $0.split(whereSeparator: { $0 == "+" }).map { String($0).lowercased() } }
                 .filter { !$0.isEmpty }
             let parsed = try parseShortcut(tokens)
+            if tokens.contains(where: { ["cmd", "command", "meta", "super", "⌘"].contains($0) }),
+               tokens.contains(where: { $0 == "c" || $0 == "x" }) {
+                // The agent is copying on purpose: a pending restore from an
+                // earlier paste must not overwrite what it copies now.
+                clipboardRestoreTask?.cancel()
+                savedClipboard = nil
+                pendingCopy = (NSPasteboard.general.changeCount, Date())
+            }
             if let anchor = clickFocus,
                anchor.pid == accessibility.frontmostPID,
                Date().timeIntervalSince(anchor.at) < 3.0 {
@@ -450,6 +531,173 @@ final class AgentActionExecutor {
         }
     }
 
+    /// Glide time proportional to distance: short hops are near-instant,
+    /// long moves stay visible but capped at `maximum`.
+    private func glideDuration(to target: CGPoint, maximum: TimeInterval) -> TimeInterval {
+        let from = cursor.position
+        let distance = hypot(target.x - from.x, target.y - from.y)
+        return min(maximum, max(0.05, distance / 3200))
+    }
+
+    // MARK: Open apps / URLs / files
+
+    private func open(
+        _ target: String,
+        inApp appName: String?,
+        isInterrupted: () -> Bool
+    ) async throws -> AgentActionOutcome {
+        let workspace = NSWorkspace.shared
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = true
+        let launched: NSRunningApplication
+        let label: String
+        do {
+            if let url = Self.explicitURL(from: target) {
+                if let appName, let appURL = Self.applicationURL(named: appName) {
+                    launched = try await workspace.open([url], withApplicationAt: appURL, configuration: configuration)
+                } else {
+                    launched = try await workspace.open(url, configuration: configuration)
+                }
+                label = url.isFileURL ? url.path : url.absoluteString
+            } else if let appURL = Self.applicationURL(named: target) {
+                launched = try await workspace.openApplication(at: appURL, configuration: configuration)
+                label = FileManager.default.displayName(atPath: appURL.path).replacingOccurrences(of: ".app", with: "")
+            } else if let url = Self.domainURL(from: target) {
+                if let appName, let appURL = Self.applicationURL(named: appName) {
+                    launched = try await workspace.open([url], withApplicationAt: appURL, configuration: configuration)
+                } else {
+                    launched = try await workspace.open(url, configuration: configuration)
+                }
+                label = url.absoluteString
+            } else {
+                throw AgentActionError.notFound(target)
+            }
+        } catch let error as AgentActionError {
+            throw error
+        } catch {
+            throw AgentActionError.notFound("\(target)\" (\(error.localizedDescription))")
+        }
+
+        // Wait (on a condition, not a fixed delay) until the app is frontmost
+        // and has a window, then let its UI settle.
+        let pid = launched.processIdentifier
+        let started = Date()
+        var frontAt: Date?
+        var nudged = false
+        while Date().timeIntervalSince(started) < 6 {
+            if isInterrupted() {
+                return AgentActionOutcome(interrupted: true, detail: "Interrupted while opening \(label)")
+            }
+            if accessibility.frontmostPID == pid {
+                if frontAt == nil { frontAt = Date() }
+                if !accessibility.isTrusted || accessibility.hasWindow(pid: pid) { break }
+                // Running app without windows (e.g. all closed): do not wait forever.
+                if let frontAt, Date().timeIntervalSince(frontAt) > 1.2 { break }
+            } else if !nudged, Date().timeIntervalSince(started) > 0.8 {
+                nudged = true
+                launched.activate()
+            }
+            try? await Task.sleep(for: .milliseconds(30))
+        }
+        _ = await settleUI(baseline: nil, maximumSeconds: 1.0, isInterrupted: isInterrupted)
+        let appTitle = launched.localizedName ?? label
+        let isFront = accessibility.frontmostPID == pid
+        let hasWindow = accessibility.hasWindow(pid: pid)
+        var detail = "Opened \(label)"
+        if appTitle != label { detail += " in \(appTitle)" }
+        detail += isFront ? " (frontmost" + (hasWindow ? ")" : ", no window open)") : " (not frontmost yet)"
+        return AgentActionOutcome(detail: detail, stateChanged: true)
+    }
+
+    private static let appAliases: [String: String] = [
+        "chrome": "Google Chrome", "google chrome": "Google Chrome",
+        "vscode": "Visual Studio Code", "vs code": "Visual Studio Code", "code": "Visual Studio Code",
+        "settings": "System Settings", "system preferences": "System Settings", "cài đặt": "System Settings",
+        "word": "Microsoft Word", "excel": "Microsoft Excel", "powerpoint": "Microsoft PowerPoint",
+        "outlook": "Microsoft Outlook", "teams": "Microsoft Teams", "edge": "Microsoft Edge",
+        "máy tính": "Calculator", "ghi chú": "Notes", "lịch": "Calendar", "ảnh": "Photos",
+        "nhắc nhở": "Reminders", "tin nhắn": "Messages", "bản đồ": "Maps"
+    ]
+
+    /// URL with an explicit scheme (`https://…`, `mailto:`) or an existing
+    /// file path.
+    static func explicitURL(from raw: String) -> URL? {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.hasPrefix("/") || text.hasPrefix("~") {
+            let path = (text as NSString).expandingTildeInPath
+            return FileManager.default.fileExists(atPath: path) ? URL(fileURLWithPath: path) : nil
+        }
+        let lower = text.lowercased()
+        let schemes = ["mailto:", "tel:", "sms:", "facetime:", "maps:", "x-apple.systempreferences:", "file:"]
+        if lower.contains("://") || schemes.contains(where: { lower.hasPrefix($0) }) {
+            return URL(string: text)
+                ?? text.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed).flatMap(URL.init(string:))
+        }
+        return nil
+    }
+
+    /// Bare host such as `youtube.com/watch?v=1` or `localhost:3000`.
+    static func domainURL(from raw: String) -> URL? {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.contains(" ") else { return nil }
+        let host = text.split(separator: "/", maxSplits: 1).first.map(String.init) ?? text
+        let isLocal = host.hasPrefix("localhost") || host.range(of: #"^\d{1,3}(\.\d{1,3}){3}(:\d+)?$"#, options: .regularExpression) != nil
+        let isDomain = host.range(of: #"^[\p{L}\d-]+(\.[\p{L}\d-]+)*\.[\p{L}]{2,}(:\d+)?$"#, options: .regularExpression) != nil
+        guard isLocal || isDomain else { return nil }
+        let full = (isLocal ? "http://" : "https://") + text
+        return URL(string: full)
+            ?? full.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed).flatMap(URL.init(string:))
+    }
+
+    /// Resolve an app by bundle id, running-app name, file name or localized
+    /// display name in the standard application folders.
+    static func applicationURL(named raw: String) -> URL? {
+        let workspace = NSWorkspace.shared
+        var name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let alias = appAliases[name.lowercased()] { name = alias }
+        if name.hasPrefix("/"), name.hasSuffix(".app"), FileManager.default.fileExists(atPath: name) {
+            return URL(fileURLWithPath: name)
+        }
+        if name.contains("."), !name.contains(" "), !name.lowercased().hasSuffix(".app"),
+           let url = workspace.urlForApplication(withBundleIdentifier: name) {
+            return url
+        }
+        if name.lowercased().hasSuffix(".app") { name = String(name.dropLast(4)) }
+        let wanted = name.lowercased()
+        guard !wanted.isEmpty else { return nil }
+
+        if let running = workspace.runningApplications.first(where: {
+            $0.activationPolicy == .regular && $0.localizedName?.lowercased() == wanted
+        }), let url = running.bundleURL {
+            return url
+        }
+
+        let fileManager = FileManager.default
+        let home = fileManager.homeDirectoryForCurrentUser.path
+        let folders = [
+            "/Applications", "/System/Applications", "/System/Applications/Utilities",
+            "/Applications/Utilities", "\(home)/Applications", "/System/Library/CoreServices",
+            "/System/Volumes/Preboot/Cryptexes/App/System/Applications"
+        ]
+        var candidates: [(name: String, display: String, url: URL)] = []
+        for folder in folders {
+            guard let items = try? fileManager.contentsOfDirectory(atPath: folder) else { continue }
+            for item in items where item.hasSuffix(".app") {
+                let path = (folder as NSString).appendingPathComponent(item)
+                let base = String(item.dropLast(4)).lowercased()
+                let display = fileManager.displayName(atPath: path).replacingOccurrences(of: ".app", with: "").lowercased()
+                candidates.append((base, display, URL(fileURLWithPath: path)))
+            }
+        }
+        if let exact = candidates.first(where: { $0.name == wanted || $0.display == wanted }) {
+            return exact.url
+        }
+        let partial = candidates
+            .filter { $0.name.contains(wanted) || $0.display.contains(wanted) }
+            .sorted { $0.name.count < $1.name.count }
+        return partial.first?.url
+    }
+
     private func point(x: Double?, y: Double?, mapping: CoordinateMapping) throws -> CGPoint {
         guard let x, let y else { throw AgentActionError.missingCoordinate }
         let mapped = mapping.screenPoint(x: x, y: y)
@@ -468,9 +716,55 @@ final class AgentActionExecutor {
     /// available (untrusted AX, no frontmost foreign window, etc.).
     private func settleAndCompare(before: String?) async -> Bool? {
         guard let before else { return nil }
-        try? await Task.sleep(for: .milliseconds(75))
-        guard let after = accessibility.stateDigest() else { return nil }
-        return before != after
+        // Return as soon as the UI reacts; only an unchanged UI pays the
+        // full window.
+        for delay in [30, 50] {
+            try? await Task.sleep(for: .milliseconds(delay))
+            guard let after = accessibility.stateDigest() else { return nil }
+            if after != before { return true }
+        }
+        return false
+    }
+
+    /// Current AX digest of the target window (nil without Accessibility).
+    func uiDigest() -> String? {
+        currentDigest()
+    }
+
+    /// Wait until the target window stops changing so the next screenshot
+    /// shows the result of the batch instead of a half-loaded screen.
+    /// Returns whether the UI differs from `baseline` (nil if unknown).
+    /// - Changed and stable for one poll → return immediately.
+    /// - Still identical to `baseline` → keep waiting up to ~0.7 s for a
+    ///   late reaction (navigation, app launch), then report unchanged.
+    func settleUI(
+        baseline: String?,
+        maximumSeconds: TimeInterval = 1.5,
+        isInterrupted: () -> Bool
+    ) async -> Bool? {
+        guard accessibility.isTrusted else {
+            try? await Task.sleep(for: .milliseconds(120))
+            return nil
+        }
+        let started = Date()
+        var previous = accessibility.stateDigest()
+        while Date().timeIntervalSince(started) < maximumSeconds {
+            if isInterrupted() || Task.isCancelled { break }
+            try? await Task.sleep(for: .milliseconds(55))
+            let current = accessibility.stateDigest()
+            defer { previous = current }
+            guard let baseline else {
+                if current == previous { return nil }
+                continue
+            }
+            if current != baseline {
+                if current == previous { return true }
+            } else if Date().timeIntervalSince(started) > 0.7 {
+                return false
+            }
+        }
+        guard let baseline else { return nil }
+        return previous != baseline
     }
 
     // MARK: Raw event posting
@@ -522,6 +816,67 @@ final class AgentActionExecutor {
             up.flags = flags
             tag(up)
             up.post(tap: .cghidEventTap)
+        }
+    }
+
+    // MARK: Paste-typing
+
+    /// Test hook: `SKY_NO_AX_TYPE=1` forces the key/paste path for `type`.
+    private static let disableAXTyping = ProcessInfo.processInfo.environment["SKY_NO_AX_TYPE"] != nil
+
+    /// Lines at least this long are pasted instead of typed key by key.
+    private static let pasteThreshold = 40
+
+    /// True when the selected keyboard source is an input method rather than
+    /// a plain layout. `SKY_FORCE_IME=1` simulates one for tests.
+    static func inputMethodActive() -> Bool {
+        if ProcessInfo.processInfo.environment["SKY_FORCE_IME"] != nil { return true }
+        guard let source = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
+              let raw = TISGetInputSourceProperty(source, kTISPropertyInputSourceType)
+        else { return false }
+        let type = Unmanaged<CFString>.fromOpaque(raw).takeUnretainedValue()
+        return !CFEqual(type, kTISTypeKeyboardLayout)
+    }
+    /// The user's clipboard before the first paste of the current batch.
+    private var savedClipboard: [[NSPasteboard.PasteboardType: Data]]?
+    private var clipboardRestoreTask: Task<Void, Never>?
+    /// Pasteboard change count when the agent last pressed cmd+c / cmd+x.
+    private var pendingCopy: (changeCount: Int, at: Date)?
+
+    private func paste(_ string: String) async {
+        let pasteboard = NSPasteboard.general
+        clipboardRestoreTask?.cancel()
+        if savedClipboard == nil {
+            savedClipboard = (pasteboard.pasteboardItems ?? []).map { item in
+                var copy: [NSPasteboard.PasteboardType: Data] = [:]
+                for type in item.types {
+                    if let data = item.data(forType: type) { copy[type] = data }
+                }
+                return copy
+            }
+        }
+        pasteboard.clearContents()
+        pasteboard.setString(string, forType: .string)
+        postKey(code: Self.keyCode("v")!, flags: .maskCommand)
+        // Apps read the pasteboard asynchronously after cmd+v.
+        try? await Task.sleep(for: .milliseconds(60))
+    }
+
+    /// Put the user's clipboard back once the target app has consumed the paste.
+    private func scheduleClipboardRestore() {
+        clipboardRestoreTask?.cancel()
+        clipboardRestoreTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(400))
+            guard !Task.isCancelled, let self, let saved = self.savedClipboard else { return }
+            self.savedClipboard = nil
+            let pasteboard = NSPasteboard.general
+            pasteboard.clearContents()
+            let items = saved.map { types -> NSPasteboardItem in
+                let item = NSPasteboardItem()
+                for (type, data) in types { item.setData(data, forType: type) }
+                return item
+            }
+            if !items.isEmpty { pasteboard.writeObjects(items) }
         }
     }
 

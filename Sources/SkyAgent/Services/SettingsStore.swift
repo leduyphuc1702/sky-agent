@@ -18,6 +18,10 @@ final class SettingsStore: ObservableObject {
         didSet { defaults.set(notesAlwaysOnTop, forKey: Keys.notesAlwaysOnTop) }
     }
 
+    @Published var launcherShortcut: String {
+        didSet { defaults.set(launcherShortcut, forKey: Keys.launcherShortcut) }
+    }
+
     enum Keys {
         static let onboardingComplete = "skydive.onboardingComplete"
         static let onboardingStep = "skydive.onboardingStep"
@@ -100,6 +104,7 @@ final class SettingsStore: ObservableObject {
         onboardingComplete = defaults.bool(forKey: Keys.onboardingComplete)
         composerTopOffset = defaults.double(forKey: Keys.composerTopOffset)
         notesAlwaysOnTop = defaults.bool(forKey: Keys.notesAlwaysOnTop)
+        launcherShortcut = LauncherShortcut.named(defaults.string(forKey: Keys.launcherShortcut)).label
     }
 
     func resetOnboarding() {

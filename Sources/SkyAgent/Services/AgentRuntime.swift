@@ -87,10 +87,19 @@ final class AgentRuntime {
     private var typingBurstCount = 0
     private var pendingSummaryForModel: String?
     private var pendingSteering: [String] = []
+    /// Facts the model saved with `remember`. Screenshots and old turns are
+    /// dropped from the history, so this is where information it read
+    /// (email contents, prices, names) survives until the task ends.
+    private var rememberedFacts: [String] = []
     private var lastScrollLogAt: Date = .distantPast
     /// The keystroke or click that submits a task is itself user input; ignore
     /// input for a short grace period so it does not immediately pause the run.
     private var suppressUserActivityUntil: Date = .distantPast
+    /// Most recent app other than SkyAgent that the user activated. Opening
+    /// the composer activates SkyAgent, so the agent hands focus back to this
+    /// app before it looks or types.
+    private var lastExternalApp: NSRunningApplication?
+    private var workspaceObserver: NSObjectProtocol?
 
     init(settings: SettingsStore? = nil) {
         let settings = settings ?? SettingsStore.shared
@@ -108,6 +117,38 @@ final class AgentRuntime {
             self?.handleUserInputEvent(event)
         }
         monitor.start()
+
+        if let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != getpid() {
+            lastExternalApp = front
+        }
+        workspaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  app.processIdentifier != getpid()
+            else { return }
+            MainActor.assumeIsolated {
+                self?.lastExternalApp = app
+            }
+        }
+    }
+
+    /// Submitting from the composer makes SkyAgent the active app, so keys
+    /// would land in the composer and the AX outline would be empty. Hand
+    /// focus back to the app the user was working in.
+    private func ensureTargetAppFrontmost() async {
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid(),
+              let target = lastExternalApp, !target.isTerminated
+        else { return }
+        NSApp.yieldActivation(to: target)
+        target.activate()
+        for _ in 0..<30 {
+            if NSWorkspace.shared.frontmostApplication?.processIdentifier == target.processIdentifier { return }
+            try? await Task.sleep(for: .milliseconds(15))
+        }
+        onLog?(.progress, "Could not hand focus back to \(target.localizedName ?? "the target app").")
     }
 
     // MARK: Public control
@@ -115,6 +156,7 @@ final class AgentRuntime {
     func start(title: String, reasoning: ReasoningEffort) {
         cancelPreview()
         cancelTaskOnly()
+        ScreenAnnotationOverlay.shared.clear()
         isRunning = true
         phase = .agentActive
         lastUserActivityAt = nil
@@ -122,6 +164,7 @@ final class AgentRuntime {
         typingBurstCount = 0
         pendingSummaryForModel = nil
         pendingSteering = []
+        rememberedFacts = []
         lastScrollLogAt = .distantPast
         suppressUserActivityUntil = Date().addingTimeInterval(0.6)
         onPhaseChange?(phase)
@@ -252,11 +295,21 @@ final class AgentRuntime {
         var messages = buildInitialMessages(taskTitle: title)
         let tools = Self.computerTools
         var step = 0
-        let maxSteps = 30
+        let maxSteps = 50
         var consecutiveNoTool = 0
         var awaitingFirstScreenshot = true
         var lastBatchCount = 0
         var lastBatchAXVerified = false
+        var lastBatchAllOK = true
+        var lastUIChanged: Bool?
+        var lastSignature = ""
+        var repeatedSignatureCount = 0
+        var stuckNote: String?
+        var recentTurnKeys: [String] = []
+        /// Compact log of every executed action. Old turns are trimmed from
+        /// the message history, so this is the agent's long-term memory of
+        /// what it already did.
+        var progress: [String] = []
         var forcedNextEffort: String?
         var forcedNextMaxTokens: Int?
         let baseEffort = reasoning.deployReasoningEffort
@@ -265,13 +318,16 @@ final class AgentRuntime {
         while !Task.isCancelled && isRunning && step < maxSteps {
             let allowed = await waitForAgentActive()
             if !allowed || Task.isCancelled || !isRunning { return }
+            await ensureTargetAppFrontmost()
 
-            // Overlap the AX outline read with ScreenCaptureKit capture. The
-            // mapping only depends on the display bounds and target width.
+            // Overlap the AX outline read (and the baseline digest used to
+            // detect whether the batch changed anything) with ScreenCaptureKit
+            // capture. The mapping only depends on the display bounds.
             let expectedMapping = ScreenCaptureService.expectedCoordinateMapping()
-            let outlineTask: Task<String?, Never> = Task { @MainActor in
-                guard let expectedMapping else { return nil }
-                return AccessibilityService.shared.contextSummary(mapping: expectedMapping)
+            let outlineTask: Task<(outline: String?, digest: String?), Never> = Task { @MainActor in
+                guard let expectedMapping else { return (nil, nil) }
+                let outline = AccessibilityService.shared.contextSummary(mapping: expectedMapping)
+                return (outline, AccessibilityService.shared.stateDigest())
             }
             let frame: ScreenCaptureFrame
             do {
@@ -291,56 +347,86 @@ final class AgentRuntime {
                 outlineTask.cancel()
                 continue
             }
-            let precomputedOutline = await outlineTask.value
+            let precomputed = await outlineTask.value
             let axOutline: String?
             if frame.coordinateMapping == expectedMapping {
-                axOutline = precomputedOutline
+                axOutline = precomputed.outline
             } else {
                 axOutline = AccessibilityService.shared.contextSummary(mapping: frame.coordinateMapping)
             }
+            let turnBaselineDigest = precomputed.digest
 
-            // Adaptive fast turn: after a batch (or an AX-verified action) the
-            // next step is usually a simple verify/done; run it at "none"
-            // reasoning effort with fewer max_tokens and escalate on truncation.
-            // A truncated turn with already-executed actions forces an
-            // escalated next turn instead of retrying from the same state.
+            // Adaptive effort: after a healthy batch (all calls ok and the UI
+            // changed) the next step is usually a quick check, so it runs at
+            // "none". Failures, an unchanged UI or repeated actions escalate
+            // instead. A truncated turn with already-executed actions forces
+            // an escalated next turn instead of retrying from the same state.
             let firstEffort: String
             let firstMaxTokens: Int
             if let forcedEffort = forcedNextEffort {
                 firstEffort = forcedEffort
-                firstMaxTokens = forcedNextMaxTokens ?? 1400
+                firstMaxTokens = forcedNextMaxTokens ?? Self.maxTokens(for: forcedEffort)
                 forcedNextEffort = nil
                 forcedNextMaxTokens = nil
+            } else if repeatedSignatureCount >= 1 || (stuckNote != nil && !lastBatchAllOK) {
+                firstEffort = Self.escalatedEffort(baseEffort)
+                firstMaxTokens = Self.maxTokens(for: firstEffort)
             } else {
                 let isFastTurn = step > 0
+                    && lastBatchAllOK
+                    && lastUIChanged != false
                     && (lastBatchCount >= 2 || lastBatchAXVerified)
                     && (baseEffort == "low" || baseEffort == "medium")
                 firstEffort = isFastTurn ? "none" : baseEffort
-                firstMaxTokens = isFastTurn ? 900 : 1400
+                firstMaxTokens = Self.maxTokens(for: firstEffort)
             }
 
             let promptText: String
             var resumedWithSummary = false
             if awaitingFirstScreenshot {
                 awaitingFirstScreenshot = false
-                promptText = "Task: \(title)\nIf every step is determinable from this screen, return the complete sequence of actions with done as the last call in this one batch."
+                promptText = "Task: \(title)\nTake the shortest reliable path. Batch every step you can predict from this screen; end the batch where you need to see a result first."
                 onActivityTitleChange?("Looking at your screen")
             } else if let summary = pendingSummaryForModel {
                 pendingSummaryForModel = nil
                 promptText = summary
                 resumedWithSummary = true
             } else if lastBatchCount > 1 {
-                promptText = "Screenshot and results after your \(lastBatchCount) actions. Continue the task, or call done if it is complete."
+                promptText = "Screenshot after your \(lastBatchCount) actions (taken once the UI settled). Check the result against the task, then continue — or call done if the task is verifiably complete."
             } else {
-                promptText = "Screenshot after your last action. Continue the task, or call done if it is complete."
+                promptText = "Screenshot after your last action (taken once the UI settled). Check the result against the task, then continue — or call done if the task is verifiably complete."
             }
 
             var promptBody = promptText
+            if let note = stuckNote {
+                promptBody += "\n" + note
+                stuckNote = nil
+            }
             if let steering = consumePendingSteeringText() {
                 promptBody += steering
             }
+            if step > 0 {
+                promptBody += "\nTask reminder: \(title)"
+            }
+            // Everything after the marker is per-turn context that
+            // compactHistory strips from older messages.
+            promptBody += Self.axOutlineMarker
+            if !rememberedFacts.isEmpty {
+                promptBody += "Your notes (saved with remember; earlier screens are gone):\n"
+                promptBody += Self.notesBlock(rememberedFacts) + "\n\n"
+            }
+            if !progress.isEmpty {
+                let recent = progress.suffix(30)
+                let omitted = progress.count - recent.count
+                promptBody += "Progress so far (oldest first):\n"
+                if omitted > 0 { promptBody += "(\(omitted) earlier actions omitted)\n" }
+                promptBody += recent.joined(separator: "\n") + "\n\n"
+            }
+            promptBody += Self.openWindowsLine()
             if let axOutline {
-                promptBody += "\n\nAccessibility outline of the frontmost app (coordinates in screenshot pixels):\n" + axOutline
+                promptBody += "\n" + axOutline
+            } else {
+                promptBody += "\n(Accessibility outline unavailable; rely on the screenshot.)"
             }
             if resumedWithSummary {
                 onActivityTitleChange?("Continuing…")
@@ -397,7 +483,7 @@ final class AgentRuntime {
             var usedMaxTokens = firstMaxTokens
             while true {
                 let effort = attempt == 0 ? firstEffort : Self.escalatedEffort(firstEffort)
-                let maxTokens = attempt == 0 ? firstMaxTokens : 2400
+                let maxTokens = attempt == 0 ? firstMaxTokens : 4500
                 usedEffort = effort
                 usedMaxTokens = maxTokens
                 if attempt > 0 {
@@ -598,17 +684,84 @@ final class AgentRuntime {
 
             let executedCount = batchState.executedCount
             let anyAXVerified = batchState.anyAXVerified
+            var allOK = true
+            var executedOpen = false
+            // highlight / read_clipboard / remember / wait never touch the
+            // target app, so a batch of only those needs no settle and no
+            // "UI unchanged" hint.
+            var touchedUI = false
+            for entry in resultEntries {
+                let ok = (entry.result["ok"] as? Bool) ?? false
+                if !ok { allOK = false }
+                if let parsed = try? AgentToolCall.parse(arguments: entry.call.arguments) {
+                    if parsed.action == .done { continue }
+                    if parsed.action == .open { executedOpen = true }
+                    if ![.highlight, .readClipboard, .remember, .wait].contains(parsed.action) { touchedUI = true }
+                    progress.append("\(step + 1). " + Self.progressLine(call: parsed, result: entry.result))
+                }
+            }
             if let summaryToFinish = batchState.summaryToFinish {
                 completeTask(summary: summaryToFinish)
                 return
             }
 
+            // Let the UI finish reacting (page loads, sheets, animations) so
+            // the next screenshot shows the result instead of a stale frame
+            // that would cost another model turn.
+            var uiChanged: Bool?
+            if executedCount > 0, touchedUI, phase == .agentActive, isRunning {
+                let settleStarted = Date()
+                uiChanged = await executor.settleUI(
+                    baseline: turnBaselineDigest,
+                    maximumSeconds: executedOpen ? 0.8 : 1.5,
+                    isInterrupted: { [weak self] in
+                        guard let self else { return true }
+                        return self.phase != .agentActive || !self.isRunning
+                    }
+                )
+                if executedOpen { uiChanged = true }
+                let settled = Date().timeIntervalSince(settleStarted)
+                if settled > 0.15 {
+                    onLog?(.progress, String(format: "UI settled in %.2fs%@", settled, uiChanged == false ? " · unchanged" : ""))
+                }
+            }
+
+            // Stuck detection: the same plan twice, or a batch that left the
+            // UI untouched, gets an explicit hint and a higher effort.
+            let signature = historyCalls.map { Self.callSignature($0.arguments) }.joined(separator: "|")
+            if !signature.isEmpty, signature == lastSignature {
+                repeatedSignatureCount += 1
+            } else {
+                repeatedSignatureCount = 0
+            }
+            lastSignature = signature
+            // Cycle detection: A→B→A→B (open item / go back) never repeats a
+            // turn verbatim, so compare targets (AX element when known)
+            // across a window of recent turns.
+            let turnKey = Self.turnTargetKey(resultEntries.map { ($0.call.arguments, $0.result) })
+            recentTurnKeys.append(turnKey)
+            if recentTurnKeys.count > 8 { recentTurnKeys.removeFirst() }
+            let cycleHits = turnKey.isEmpty ? 0 : recentTurnKeys.filter { $0 == turnKey }.count
+            if cycleHits >= 3 {
+                repeatedSignatureCount = max(repeatedSignatureCount, 1)
+                onLog?(.progress, "Loop detected: same target \(cycleHits)× in the last \(recentTurnKeys.count) turns")
+                stuckNote = "Warning: you are going in a loop — you have done this same action \(cycleHits) times in the last \(recentTurnKeys.count) turns. Earlier screenshots are discarded, so anything you only looked at is gone. If you are reading items, save what you learned with remember before navigating away, then move on to the next unread item or finish. Do not reopen items that are already in your notes."
+            } else if repeatedSignatureCount >= 1 {
+                stuckNote = "Warning: you just repeated exactly the same actions as the previous turn. They are not working — choose a different approach (another element, a keyboard shortcut, scrolling, the open action, or escape to dismiss an overlay)."
+            } else if !allOK {
+                stuckNote = "Some actions failed (see tool results). Do not retry them unchanged."
+            } else if uiChanged == false, executedCount > 0 {
+                stuckNote = "Note: the UI did not change after your last actions. Verify on the screenshot; if nothing happened, try a different approach instead of repeating."
+            }
+
             if partialContinuation {
                 pendingSummaryForModel = "Your previous response hit max_tokens after \(executedCount) action(s) executed. A fresh screenshot is attached; continue the remaining task without repeating completed actions."
                 forcedNextEffort = Self.escalatedEffort(usedEffort)
-                forcedNextMaxTokens = 2400
+                forcedNextMaxTokens = 4500
                 lastBatchCount = executedCount
                 lastBatchAXVerified = anyAXVerified
+                lastBatchAllOK = allOK
+                lastUIChanged = uiChanged
                 step += 1
                 continue
             }
@@ -618,6 +771,8 @@ final class AgentRuntime {
             }
             lastBatchCount = executedCount
             lastBatchAXVerified = anyAXVerified
+            lastBatchAllOK = allOK
+            lastUIChanged = uiChanged
             step += 1
         }
 
@@ -735,6 +890,19 @@ final class AgentRuntime {
             return
         }
 
+        if call.action == .remember {
+            let fact = (call.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !fact.isEmpty else {
+                state.resultByIndex[item.index] = ["ok": false, "error": "remember needs text."]
+                return
+            }
+            rememberedFacts.append(fact.count > 1_500 ? String(fact.prefix(1_500)) + "…" : fact)
+            state.resultByIndex[item.index] = ["ok": true, "action": "remember", "result": "Saved note #\(rememberedFacts.count)."]
+            state.executedCount += 1
+            onLog?(.commands, "Remembered \(fact.count) characters (\(rememberedFacts.count) notes) · \(call.activityLabel)")
+            return
+        }
+
         let label = call.activityLabel
         onActivityTitleChange?(label)
         do {
@@ -768,7 +936,10 @@ final class AgentRuntime {
                 state.executedCount += 1
                 if outcome.axFastPath { state.anyAXVerified = true }
                 let unchanged = outcome.stateChanged == false ? " (AX state unchanged)" : ""
-                onLog?(.commands, "\(outcome.detail) · \(label)\(unchanged)")
+                let logged = call.action == .readClipboard
+                    ? "Read \(outcome.detail.count) characters from the clipboard"
+                    : outcome.detail
+                onLog?(.commands, "\(logged) · \(label)\(unchanged)")
             }
         } catch {
             state.resultByIndex[item.index] = ["ok": false, "error": error.localizedDescription]
@@ -800,7 +971,7 @@ final class AgentRuntime {
             cursor.yieldToUser()
             onPhaseChange?(phase)
             onActivityTitleChange?("Watching what you do")
-            onLog?(.progress, "User input detected. Paused to watch.")
+            onLog?(.progress, "User input detected (\(monitor.lastTrigger)). Paused to watch.")
             startIdleMonitor()
         case .countdown:
             countdownTask?.cancel()
@@ -1012,37 +1183,51 @@ final class AgentRuntime {
 
     private func buildInitialMessages(taskTitle: String) -> [[String: Any]] {
         var system = """
-        You are SkyAgent, a fast desktop agent that controls the user's Mac from screenshots and the computer tool.
+        You are SkyAgent, a capable and fast agent that operates the user's Mac to get real work done in any app: browsers and websites, Finder and files, Mail/Messages/Zalo/Slack, Office/Pages/Numbers, Notes, System Settings, developer tools, and so on.
         Task: \(taskTitle)
-        Each turn you receive a 1280px-wide screenshot JPEG plus, when available, an Accessibility outline of the frontmost app (labelled controls with coordinates in screenshot pixels, display values and visible text). Coordinates are screenshot pixels, origin top-left.
+        Today is \(Self.todayString()).
 
-        Actions (return 1-10 computer calls per turn):
-        - click / double_click / right_click: click at (x, y); optional "modifiers": ["cmd" | "shift" | "option" | "ctrl"] for modifier-clicks.
-        - drag: press at (x, y) and drag smoothly to (x2, y2); optional seconds (default 0.55, max 2.5) and modifiers.
-        - hold: hold the left mouse button at (x, y) for seconds (default 0.8, max 5).
-        - scroll: smooth scroll at (x, y) by dy pixels; positive dy scrolls down.
-        - type: type text into the focused field; the executor focuses the field you just clicked or waits for the field a shortcut opened.
-        - key: press a keyboard shortcut, e.g. ["cmd", "space"], ["cmd", "a"], ["cmd", "c"], ["cmd", "v"], ["return"], ["tab"], ["escape"].
-        - move: move the pointer to (x, y).
-        - wait: wait for the UI to settle (seconds, max 5); use only when the UI is visibly loading.
-        - done: finish the task with a short summary; must be the last call.
+        Every turn you get a 1280px-wide screenshot (coordinates are screenshot pixels, origin top-left), a list of open windows, an Accessibility (AX) outline of the frontmost window (app, window title, page URL, keyboard focus, then visible controls and text with exact coordinates; open menus first), and a progress log of the actions you already took.
 
-        Speed rules — finish in as few turns as possible:
-        - Keyboard first: prefer shortcuts and typing over menu clicks. cmd+space opens Spotlight, then type the app name and press return. cmd+a selects all, so a following type replaces it. cmd+c/cmd+v copy/paste, cmd+z undo, cmd+s save, cmd+f find, cmd+n new, cmd+tab switch apps, tab moves between fields, return confirms.
-        - Type instead of clicking many controls: when the task is entering a short expression/text and confirming (e.g. Calculator: click the window once if needed, type "12*34", press return), do that instead of pressing individual on-screen buttons. After clicking any text field you can immediately type or send shortcuts; batch click → key → type → return when predictable. Use modifier-clicks (cmd-click to multi-select, shift-click for a range, option-drag to copy).
-        - Fast single-shot: your batch MUST end with done whenever every target is visible or in the AX outline and the remaining steps are deterministic (replacing text and saving, arithmetic, toggling a known control, clicking a visible app icon). Do not spend a second turn confirming deterministic work: compute the result yourself and put it in done's summary in the same batch. Only omit done when a genuinely unknown screen or result must be inspected first.
-        - Predictable sheets: standard macOS sheets opened by a shortcut have a fixed follow-up (new folder cmd+shift+n → type name → return, save cmd+s, go-to-folder cmd+shift+g → type path → return). Include that follow-up and done in the same batch instead of waiting to inspect the sheet.
-        - Otherwise batch 1-5 predictable calls without done, then inspect the next screenshot/outline. Do not add wait between click/key/type: focus synchronization is automatic. Use wait only for real loading transitions.
-        - Put "intent" (2-5 words) on the first call of a batch; omit it on repeated calls to save tokens.
+        ACTIONS — call the computer tool 1-10 times per turn; calls run in order:
+        - open: text = app name ("Safari", "Notes", "System Settings"), bundle id, URL ("https://…", or a bare domain like "youtube.com"), or file/folder path. Optional "app" opens a URL/file in a specific app ("Google Chrome"). Launches or activates it and waits until it is frontmost. Much faster and more reliable than Spotlight, the Dock or Launchpad.
+        - click / double_click / right_click at (x, y); optional modifiers ["cmd","shift","option","ctrl"] (cmd-click multi-select, shift-click range).
+        - type: types text into the focused field (the field you just clicked, or the one a shortcut opened). Clicking a field then typing works in one batch. Use "\\n" inside text only when you really want Return.
+        - key: one shortcut per call, e.g. ["cmd","l"], ["cmd","a"], ["return"], ["tab"], ["escape"], ["down"], ["cmd","shift","g"].
+        - scroll at (x, y) by dy pixels (positive = down; ~600 ≈ one screen). Scroll over the content you want to move.
+        - drag (x,y → x2,y2), hold (seconds), move (hover to reveal), wait (seconds ≤5, only for visible loading that outlasts the automatic settle).
+        - highlight: draw a red mark on the user's screen to point something out — a ring around (x, y), or a box from (x, y) to (x2, y2) — with an optional short label in text. Use it when the user asks you to show, find, point out, mark up or compare things on screen; it does not touch the app. Marks stay ~20 s; you cannot see them in screenshots.
+        - read_clipboard: returns the clipboard's text in the tool result. To read long content exactly (an email body, an article, a document), click into it → cmd+a → cmd+c → read_clipboard, instead of scrolling and reading screenshots.
+        - remember: text = facts you will need later (who/what/when/action needed, numbers, links). Only the newest screenshot is kept and old turns are dropped, so anything you only looked at is forgotten once you navigate away; your notes are shown again every turn. Remember in the same batch as the navigation that leaves the page.
+        - done: summary; must be the last call.
 
-        Rules:
-        - Prefer the Accessibility outline's labels and coordinates for exact targets; use the screenshot for context.
-        - Results include ax_fast, ax_element and (for single actions) state_changed. state_changed:false can simply mean focus or selection changed; check the new screenshot before repeating an action. Batched calls are verified together on the next screenshot/AX digest.
-        - Do not repeat a failing action; try another approach.
-        - The user may interrupt at any time; you will pause, see what they did, and resume on the updated screen. Adapt your plan.
-        - Live voice instructions override the earlier plan if they conflict.
-        - If the user speaks or writes in Vietnamese, write the done summary in Vietnamese.
-        - When the task is complete, call the computer tool with action "done" and a short summary.
+        HOW TO WORK
+        1. Orient first: which app/window is frontmost, what has keyboard focus, what's on screen. Prefer coordinates from the AX outline (exact centers) over estimating from pixels; use the screenshot for layout, icons and anything the outline lacks.
+        2. Take the shortest reliable path, and batch every step whose outcome you can predict from the current screen (e.g. open → click field → type → return; cmd+l → type URL → return). End the batch where the next step depends on something you cannot see yet: a page that must load, search results, a menu or dialog that will open, a list that will change. After each batch the UI is allowed to settle and you get a fresh screenshot — check it actually did what you expected.
+        3. Keyboard first: cmd+l address bar, cmd+t new tab, cmd+w close tab, cmd+[ back, cmd+f find in page, cmd+a / c / v / x / z, cmd+s save, cmd+n new, cmd+, settings, cmd+q quit, cmd+tab switch apps, tab / shift+tab between fields, return submits, escape closes popovers. Replace text in a field: click it → cmd+a → type.
+        4. Web: go to sites directly (open the URL, or cmd+l → URL → return) instead of clicking through search engines. To search the web open "https://www.google.com/search?q=<url-encoded query>". On a site, use its own search box. Click links/buttons from the AX outline. Dismiss cookie banners and popups first.
+        5. Finding things: if what you need is not visible, use search (app search field, cmd+f, Finder search, Spotlight), or scroll and look again. Never click coordinates of things you cannot see.
+        6. Files: Finder cmd+shift+g → path → return goes to any folder; open a file with the open action and its path. Save dialogs: cmd+shift+g sets the folder, the name field is focused.
+        7. Reading: when the task needs information, read it from the AX outline text and the screenshot. Scroll for more if needed. Copy/paste (cmd+c, cmd+v) to move text between apps instead of retyping long text.
+        8. Collecting from many items (emails, messages, search results): work from the list first — the AX outline of a mail list usually has sender, subject and snippet for every row, so remember the relevant rows straight from it. Open an item only when the snippet is not enough, remember its gist, then go to the next unread one; never reopen an item already in your notes. Then write the result where the task asks.
+        9. Accounts: if the task names an account and the site shows another one, switch directly by URL rather than through account menus — Gmail: open "https://mail.google.com/mail/u/?authuser=<email>", then reuse the /u/N/ it lands on for searches, e.g. "https://mail.google.com/mail/u/N/#search/newer_than%3A1d" (search by URL instead of typing into the search box).
+
+        FINISHING
+        - Call done only when the result is visible on screen or confirmed by tool results, and the summary must say what you actually observed. For questions / lookups, put the answer you read in the summary. Never invent results, numbers or confirmations.
+        - Put done in the same batch only for trivially certain work whose result you can compute yourself (e.g. typing an expression into Calculator and pressing return). For navigation, loading, search, saving, sending or any unknown dialog, look at the result first.
+        - Blocked (login, password, 2FA, CAPTCHA, payment, missing permission, or an ambiguous request)? Call done explaining exactly what you need from the user. Never guess passwords or personal data.
+        - Before irreversible or outward-facing actions the user did not clearly ask for (deleting files, purchasing, sending a message/email, posting publicly, changing security settings), stop and ask in done's summary. If the task explicitly asks for it, go ahead.
+
+        RECOVERY
+        - Tool results report ok/error, ax_fast, ax_element and state_changed; you will also be told when the UI did not change. If something failed or nothing changed, do not repeat it unchanged: try a different element, a keyboard shortcut, scrolling, the open action, or escape to close an overlay.
+        - Unexpected dialogs, alerts, popups, update prompts: handle them first (usually dismiss/cancel unless they are part of the task).
+        - The wrong app/window is in front: use open (or cmd+tab / click its window) before typing — keystrokes always go to the frontmost app.
+        - Lost? Re-read the progress log and the current screen, then re-plan.
+        - The user may take over at any time; you will be told what they did. Live voice instructions override the earlier plan.
+
+        STYLE
+        - Put a short present-participle "intent" (2-5 words, e.g. "Opening Gmail") on the first call of each batch.
+        - Keep reasoning brief and decisive. Write done's summary in the user's language (Vietnamese if the task is in Vietnamese).
         """
         let defaults = UserDefaults.standard
         if let custom = defaults.string(forKey: SettingsStore.Keys.systemPrompt)?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
@@ -1087,23 +1272,24 @@ final class AgentRuntime {
             "type": "function",
             "function": [
                 "name": "computer",
-                "description": "Control the Mac desktop. Return 1-10 computer tool calls per turn to batch predictable actions (they execute in order); coordinates are in the attached screenshot's pixel space. For deterministic tasks, include done as the last call of the same batch instead of waiting for another turn.",
+                "description": "Control the Mac desktop. Return 1-10 computer tool calls per turn to batch predictable actions (they execute in order); coordinates are in the attached screenshot's pixel space. Use open for apps, URLs and files. Call done (last) only once the result is verified or trivially certain.",
                 "parameters": [
                     "type": "object",
                     "properties": [
                         "action": [
                             "type": "string",
                             "enum": [
-                                "click", "double_click", "right_click", "drag", "hold", "scroll",
-                                "type", "key", "move", "wait", "done"
+                                "open", "click", "double_click", "right_click", "drag", "hold", "scroll",
+                                "type", "key", "move", "wait", "highlight", "read_clipboard", "remember", "done"
                             ],
                             "description": "The action to perform."
                         ],
+                        "app": ["type": "string", "description": "For open: app to open the URL/file with (optional)."],
                         "x": ["type": "integer", "description": "X coordinate in screenshot pixels."],
                         "y": ["type": "integer", "description": "Y coordinate in screenshot pixels."],
-                        "x2": ["type": "integer", "description": "Drag end X coordinate in screenshot pixels."],
-                        "y2": ["type": "integer", "description": "Drag end Y coordinate in screenshot pixels."],
-                        "text": ["type": "string", "description": "Text to type for the type action."],
+                        "x2": ["type": "integer", "description": "Drag end / highlight box corner X coordinate in screenshot pixels."],
+                        "y2": ["type": "integer", "description": "Drag end / highlight box corner Y coordinate in screenshot pixels."],
+                        "text": ["type": "string", "description": "Text to type (type), the app name / URL / path to open (open), the facts to keep (remember), or the label shown next to a highlight."],
                         "keys": [
                             "type": "array",
                             "items": ["type": "string"],
@@ -1127,7 +1313,144 @@ final class AgentRuntime {
 
     // MARK: History compaction / streaming helpers
 
-    static let axOutlineMarker = "\n\nAccessibility outline of the frontmost app (coordinates in screenshot pixels):\n"
+    static let axOutlineMarker = "\n\nScreen context (Accessibility; coordinates in screenshot pixels):\n"
+
+    /// Output budget per reasoning effort. Reasoning tokens count against
+    /// max_tokens, and a truncated turn costs a full extra round trip, so the
+    /// budget is generous; unused budget costs nothing.
+    static func maxTokens(for effort: String) -> Int {
+        switch effort {
+        case "none": return 1200
+        case "low": return 2000
+        case "medium": return 3200
+        default: return 4500
+        }
+    }
+
+    static func todayString() -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "EEEE, yyyy-MM-dd"
+        return formatter.string(from: Date())
+    }
+
+    /// On-screen windows of other apps, front to back, so the model knows
+    /// what is open beyond the frontmost window.
+    static func openWindowsLine(limit: Int = 8) -> String {
+        let windows = DesktopWindowCatalog.list(includeOffscreen: false)
+        guard !windows.isEmpty else { return "Open windows: none" }
+        let items = windows.prefix(limit).map { window -> String in
+            let title = WindowContextService.clean(window.title, limit: 60)
+            return title.isEmpty ? window.appName : "\(window.appName) — \"\(title)\""
+        }
+        let more = windows.count > limit ? " | +\(windows.count - limit) more" : ""
+        return "Open windows (front to back): " + items.joined(separator: " | ") + more
+    }
+
+    /// Identity of a call for repeat detection (ignores the intent label).
+    static func callSignature(_ arguments: String) -> String {
+        guard let call = try? AgentToolCall.parse(arguments: arguments) else { return arguments }
+        let x = call.x.map { String(Int($0 / 8)) } ?? ""
+        let y = call.y.map { String(Int($0 / 8)) } ?? ""
+        return [call.action.rawValue, x, y, call.text ?? "", (call.keys ?? []).joined(separator: "+"), call.dy.map { String(Int($0)) } ?? ""]
+            .joined(separator: ",")
+    }
+
+    /// What a turn navigated to, for loop detection: clicks/opens/typing by
+    /// AX element (or coarse position), ignoring scrolls, keys and waits.
+    /// Turns that read or saved information made progress and yield "".
+    static func turnTargetKey(_ entries: [(arguments: String, result: [String: Any])]) -> String {
+        var parts: [String] = []
+        for entry in entries {
+            guard let call = try? AgentToolCall.parse(arguments: entry.arguments) else { continue }
+            switch call.action {
+            case .readClipboard, .remember, .done:
+                return ""
+            case .click, .doubleClick, .rightClick:
+                if let element = entry.result["ax_element"] as? String, !element.isEmpty {
+                    parts.append("\(call.action.rawValue):\(element.prefix(80))")
+                } else {
+                    parts.append("\(call.action.rawValue):\(Int((call.x ?? 0) / 40)),\(Int((call.y ?? 0) / 40))")
+                }
+            case .open:
+                parts.append("open:\(call.text ?? "")")
+            case .type:
+                parts.append("type:\(call.text ?? "")")
+            default:
+                continue
+            }
+        }
+        return parts.joined(separator: "|")
+    }
+
+    /// The remembered notes, newest kept when they outgrow the budget.
+    static func notesBlock(_ facts: [String], budget: Int = 10_000) -> String {
+        var kept: [String] = []
+        var used = 0
+        for (index, fact) in facts.enumerated().reversed() {
+            let line = "#\(index + 1) \(fact)"
+            if used + line.count > budget, !kept.isEmpty { break }
+            kept.append(line)
+            used += line.count
+        }
+        let omitted = facts.count - kept.count
+        return (omitted > 0 ? "(\(omitted) older notes omitted)\n" : "") + kept.reversed().joined(separator: "\n")
+    }
+
+    /// One line of the progress log, in screenshot coordinates.
+    static func progressLine(call: AgentToolCall, result: [String: Any]) -> String {
+        var action: String
+        func at() -> String {
+            guard let x = call.x, let y = call.y else { return "" }
+            return " (\(Int(x)), \(Int(y)))"
+        }
+        switch call.action {
+        case .click, .doubleClick, .rightClick, .move, .hold:
+            let mods = (call.modifiers ?? []).isEmpty ? "" : " +" + (call.modifiers ?? []).joined(separator: "+")
+            action = call.action.rawValue + at() + mods
+        case .drag:
+            action = "drag" + at() + " → (\(Int(call.x2 ?? 0)), \(Int(call.y2 ?? 0)))"
+        case .scroll:
+            action = "scroll dy=\(Int(call.dy ?? 0))" + at()
+        case .type:
+            let text = (call.text ?? "").replacingOccurrences(of: "\n", with: "⏎")
+            action = "type \"\(text.count > 60 ? String(text.prefix(59)) + "…" : text)\""
+        case .key:
+            action = "key " + (call.keys ?? []).joined(separator: "+")
+        case .open:
+            action = "open \"\(call.text ?? "")\"" + (call.app.map { " in \($0)" } ?? "")
+        case .highlight:
+            action = "highlight" + at() + (call.text.map { " \"\($0)\"" } ?? "")
+        case .readClipboard:
+            let chars = (result["result"] as? String)?.count ?? 0
+            action = "read_clipboard (\(chars) chars)"
+        case .remember:
+            let text = call.text ?? ""
+            action = "remember \"\(text.count > 50 ? String(text.prefix(49)) + "…" : text)\""
+        case .wait:
+            action = "wait \(call.seconds ?? 0.5)s"
+        case .done:
+            action = "done"
+        }
+        if let element = result["ax_element"] as? String, !element.isEmpty {
+            action += " [\(element.count > 40 ? String(element.prefix(39)) + "…" : element)]"
+        }
+        if let intent = call.intent?.trimmingCharacters(in: .whitespacesAndNewlines), !intent.isEmpty {
+            action = "\(intent): " + action
+        }
+        let ok = (result["ok"] as? Bool) ?? false
+        if ok {
+            if call.action == .open, let detail = result["result"] as? String {
+                return action + " → " + detail
+            }
+            if (result["state_changed"] as? Bool) == false {
+                return action + " → ok (no visible change)"
+            }
+            return action + " → ok"
+        }
+        let error = (result["error"] as? String) ?? "failed"
+        return action + " → FAILED: " + error
+    }
 
     /// Keep only the newest screenshot and Accessibility outline in the
     /// request: older user messages keep their text/task summary but swap the
@@ -1149,7 +1472,7 @@ final class AgentRuntime {
                    let text = item["text"] as? String,
                    let markerRange = text.range(of: Self.axOutlineMarker) {
                     var updated = item
-                    updated["text"] = String(text[..<markerRange.lowerBound]) + "\n[earlier accessibility outline omitted]"
+                    updated["text"] = String(text[..<markerRange.lowerBound]) + "\n[earlier screen context omitted]"
                     return updated
                 }
                 return item

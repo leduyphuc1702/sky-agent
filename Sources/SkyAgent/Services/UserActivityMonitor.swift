@@ -24,6 +24,9 @@ final class UserActivityMonitor {
     private var runLoopSource: CFRunLoopSource?
     private(set) var isRunning = false
 
+    /// What raised the latest `onActivity` (event type, source pid), for logs.
+    private(set) var lastTrigger = ""
+
     private var lastPointerLocation: CGPoint = .zero
     private var dragStart: CGPoint?
     private var clickCount = 1
@@ -114,6 +117,7 @@ final class UserActivityMonitor {
         }
 
         let point = event.location
+        lastTrigger = "event \(type.rawValue) from pid \(sourcePID) at (\(Int(point.x)), \(Int(point.y)))"
 
         if type != .keyDown && type != .flagsChanged {
             let ignored = ignoredRectsProvider?() ?? []

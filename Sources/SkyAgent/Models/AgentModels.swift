@@ -49,6 +49,10 @@ enum AgentAction: String, CaseIterable, Sendable {
     case key
     case move
     case wait
+    case open
+    case highlight
+    case readClipboard = "read_clipboard"
+    case remember
     case done
 }
 
@@ -65,6 +69,8 @@ struct AgentToolCall: Equatable, Sendable {
     var seconds: Double?
     var summary: String?
     var intent: String?
+    /// Application used by `open` for a URL or file (optional).
+    var app: String?
 
     static func parse(arguments: String) throws -> AgentToolCall {
         let trimmed = arguments.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -119,7 +125,8 @@ struct AgentToolCall: Equatable, Sendable {
             dy: number("dy"),
             seconds: number("seconds"),
             summary: dict["summary"] as? String,
-            intent: dict["intent"] as? String
+            intent: dict["intent"] as? String,
+            app: dict["app"] as? String
         )
     }
 
@@ -139,6 +146,10 @@ struct AgentToolCall: Equatable, Sendable {
         case .key: return "Pressing keys"
         case .move: return "Moving the pointer"
         case .wait: return "Waiting"
+        case .open: return "Opening \(text ?? "app")"
+        case .highlight: return "Pointing it out"
+        case .readClipboard: return "Reading the clipboard"
+        case .remember: return "Taking notes"
         case .done: return "Finishing up"
         }
     }

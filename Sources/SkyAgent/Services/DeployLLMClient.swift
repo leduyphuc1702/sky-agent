@@ -93,6 +93,7 @@ struct LLMStreamProgress: Sendable {
 
 enum LLMClientError: LocalizedError {
     case invalidURL
+    case missingAPIKey
     case httpStatus(Int, String)
     case transport(String)
     case emptyResponse
@@ -101,6 +102,8 @@ enum LLMClientError: LocalizedError {
         switch self {
         case .invalidURL:
             return "The model endpoint URL is invalid."
+        case .missingAPIKey:
+            return "No model API key. Add it in Settings → Model, or run `launchctl setenv SKYAGENT_API_KEY …` and relaunch SkyAgent."
         case .httpStatus(let code, let message):
             return message.isEmpty ? "The model endpoint returned HTTP \(code)." : "HTTP \(code): \(message)"
         case .transport(let message):
@@ -150,6 +153,7 @@ final class DeployLLMClient {
 
     func listModels() async throws -> [String] {
         guard let url = configuration.modelsURL else { throw LLMClientError.invalidURL }
+        guard !configuration.apiKey.isEmpty else { throw LLMClientError.missingAPIKey }
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.setValue("Bearer \(configuration.apiKey)", forHTTPHeaderField: "Authorization")
@@ -187,6 +191,7 @@ final class DeployLLMClient {
         onProgress: ((LLMStreamProgress) -> Void)? = nil
     ) async throws -> LLMCompletion {
         guard let url = configuration.chatCompletionsURL else { throw LLMClientError.invalidURL }
+        guard !configuration.apiKey.isEmpty else { throw LLMClientError.missingAPIKey }
 
         var payload: [String: Any] = [
             "model": configuration.model,

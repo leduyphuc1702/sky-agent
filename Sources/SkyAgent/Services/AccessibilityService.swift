@@ -49,8 +49,20 @@ final class AccessibilityService {
     static let outlineRoles: Set<String> = [
         "AXButton", "AXCheckBox", "AXRadioButton", "AXPopUpButton",
         "AXMenuButton", "AXTextField", "AXTextArea", "AXSearchField",
-        "AXComboBox", "AXLink", "AXSlider", "AXTab", "AXDisclosureTriangle"
+        "AXComboBox", "AXLink", "AXSlider", "AXTab", "AXDisclosureTriangle",
+        "AXMenuItem", "AXMenuBarItem", "AXIncrementor", "AXColorWell"
     ]
+
+    /// Chromium browsers only build their web Accessibility tree when an
+    /// assistive client asks for it (`AXEnhancedUserInterface`).
+    static let chromiumBundleIDs: Set<String> = [
+        "com.google.Chrome", "com.google.Chrome.beta", "com.google.Chrome.canary",
+        "com.microsoft.edgemac", "com.brave.Browser", "company.thebrowser.Browser",
+        "com.operasoftware.Opera", "com.vivaldi.Vivaldi", "org.chromium.Chromium",
+        "ru.yandex.desktop.yandex-browser", "com.coccoc.Coccoc"
+    ]
+
+    private var webAXEnabledPIDs = Set<pid_t>()
 
     private init() {}
 
@@ -64,6 +76,37 @@ final class AccessibilityService {
 
     var frontmostPID: pid_t? {
         NSWorkspace.shared.frontmostApplication?.processIdentifier
+    }
+
+    /// The app the agent is working in: the frontmost app, or — while
+    /// SkyAgent's own composer is frontmost — the owner of the topmost
+    /// on-screen window of another app.
+    var targetPID: pid_t? {
+        if let front = frontmostPID, front != ownPID { return front }
+        guard let raw = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        for entry in raw {
+            guard let pid = (entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                  pid != ownPID,
+                  (entry[kCGWindowLayer as String] as? NSNumber)?.intValue == 0
+            else { continue }
+            return pid
+        }
+        return nil
+    }
+
+    /// Ask Chromium / Electron apps to expose their web content tree. Done
+    /// once per process; harmless for apps that ignore the attributes.
+    func enableWebAccessibility(pid: pid_t) {
+        guard isTrusted, pid != ownPID, !webAXEnabledPIDs.contains(pid) else { return }
+        webAXEnabledPIDs.insert(pid)
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        if let bundleID = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier,
+           Self.chromiumBundleIDs.contains(bundleID) {
+            AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+        }
     }
 
     // MARK: Element inspection
@@ -115,6 +158,71 @@ final class AccessibilityService {
         var value: pid_t = 0
         AXUIElementGetPid(element, &value)
         return value
+    }
+
+    private static let nodeAttributes: [String] = [
+        kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
+        kAXValueAttribute, "AXIdentifier", kAXPositionAttribute, kAXSizeAttribute,
+        kAXEnabledAttribute, "AXURL", kAXChildrenAttribute
+    ]
+
+    /// Element info plus children in a single Accessibility IPC round trip
+    /// (instead of ~11 separate attribute reads). Action names are only read
+    /// when requested because they cost another round trip.
+    func node(of element: AXUIElement, includeActions: Bool = false) -> (info: AXElementInfo, children: [AXUIElement]) {
+        var raw: CFArray?
+        let names = Self.nodeAttributes as CFArray
+        guard AXUIElementCopyMultipleAttributeValues(element, names, AXCopyMultipleAttributeOptions(rawValue: 0), &raw) == .success,
+              let values = raw as? [AnyObject],
+              values.count == Self.nodeAttributes.count
+        else {
+            var fallback = info(of: element)
+            if !includeActions { fallback.actions = [] }
+            return (fallback, children(of: element))
+        }
+        func value(_ index: Int) -> CFTypeRef? {
+            let item = values[index] as CFTypeRef
+            if CFGetTypeID(item) == AXValueGetTypeID(),
+               AXValueGetType(unsafeBitCast(item, to: AXValue.self)) == .axError {
+                return nil
+            }
+            return item
+        }
+        func text(_ index: Int) -> String {
+            guard let item = value(index) else { return "" }
+            if let string = item as? String { return string }
+            if let number = item as? NSNumber { return number.stringValue }
+            return ""
+        }
+        var frame: CGRect?
+        if let position = value(6), let size = value(7),
+           CFGetTypeID(position) == AXValueGetTypeID(), CFGetTypeID(size) == AXValueGetTypeID() {
+            var point = CGPoint.zero
+            var extent = CGSize.zero
+            if AXValueGetValue(unsafeBitCast(position, to: AXValue.self), .cgPoint, &point),
+               AXValueGetValue(unsafeBitCast(size, to: AXValue.self), .cgSize, &extent) {
+                frame = CGRect(origin: point, size: extent)
+            }
+        }
+        var url = ""
+        if let rawURL = value(9) {
+            if let link = rawURL as? URL { url = link.absoluteString } else if let string = rawURL as? String { url = string }
+        }
+        let info = AXElementInfo(
+            role: text(0),
+            subrole: text(1),
+            title: text(2),
+            description: text(3),
+            value: text(4),
+            identifier: text(5),
+            frame: frame,
+            actions: includeActions ? actionNames(of: element) : [],
+            enabled: (value(8) as? NSNumber)?.boolValue ?? true,
+            pid: pid(of: element),
+            url: url
+        )
+        let kids = value(10) as? [AXUIElement] ?? []
+        return (info, kids)
     }
 
     func info(of element: AXUIElement) -> AXElementInfo {
@@ -265,7 +373,7 @@ final class AccessibilityService {
     // MARK: Window snapshot / digest
 
     private func focusedWindow() -> AXUIElement? {
-        guard let pid = frontmostPID, pid != ownPID else { return nil }
+        guard let pid = targetPID, pid != ownPID else { return nil }
         let app = AXUIElementCreateApplication(pid)
         if let window = axElement(from: copyAttribute(app, kAXFocusedWindowAttribute as CFString)) {
             return window
@@ -277,29 +385,60 @@ final class AccessibilityService {
         return nil
     }
 
+    func hasWindow(pid: pid_t) -> Bool {
+        let app = AXUIElementCreateApplication(pid)
+        if axElement(from: copyAttribute(app, kAXFocusedWindowAttribute as CFString)) != nil { return true }
+        return !((copyAttribute(app, kAXWindowsAttribute as CFString) as? [AXUIElement]) ?? []).isEmpty
+    }
+
+    /// Depth-first (document order) walk with a node and time budget.
+    /// Subtrees whose frame lies entirely outside `visibleRect` are skipped,
+    /// so long scrolled-away lists and web pages cost nothing.
     private func traverse(
         from root: AXUIElement,
         maxDepth: Int,
         maxNodes: Int,
+        timeBudget: TimeInterval = 0.25,
+        visibleRect: CGRect? = nil,
         visit: (AXUIElement, AXElementInfo, Int) -> Void
     ) -> Int {
         var stack: [(AXUIElement, Int)] = [(root, 0)]
         var visited = 0
+        let deadline = Date().addingTimeInterval(timeBudget)
         while let (element, depth) = stack.popLast() {
-            if visited >= maxNodes { break }
+            if visited >= maxNodes || Date() > deadline { break }
             visited += 1
-            let elementInfo = info(of: element)
+            let (elementInfo, kids) = node(of: element)
+            if let visibleRect, let frame = elementInfo.frame,
+               frame.width > 0, frame.height > 0, !frame.intersects(visibleRect) {
+                continue
+            }
             visit(element, elementInfo, depth)
-            if depth < maxDepth {
-                let kids = children(of: element)
-                if !kids.isEmpty {
-                    for kid in kids.reversed() {
-                        stack.append((kid, depth + 1))
-                    }
+            if depth < maxDepth, !kids.isEmpty {
+                for kid in kids.reversed() {
+                    stack.append((kid, depth + 1))
                 }
             }
         }
         return visited
+    }
+
+    /// Visible part of the target window (window frame clipped to its screen).
+    private func visibleRect(of window: AXUIElement) -> CGRect? {
+        guard let frame = frame(of: window) else { return nil }
+        let screens = NSScreen.screens.map { screen -> CGRect in
+            // NSScreen uses bottom-left origin; AX frames use top-left.
+            let primaryHeight = NSScreen.screens.first?.frame.height ?? screen.frame.height
+            return CGRect(
+                x: screen.frame.minX,
+                y: primaryHeight - screen.frame.maxY,
+                width: screen.frame.width,
+                height: screen.frame.height
+            )
+        }
+        let screen = screens.first(where: { $0.intersects(frame) }) ?? screens.first ?? frame
+        let clipped = frame.intersection(screen)
+        return clipped.isNull ? frame : clipped
     }
 
     /// Deterministic fingerprint of the frontmost window's Accessibility tree
@@ -308,7 +447,13 @@ final class AccessibilityService {
     func stateDigest() -> String? {
         guard isTrusted, let window = focusedWindow() else { return nil }
         var parts: [String] = []
-        let visited = traverse(from: window, maxDepth: 8, maxNodes: 180) { _, elementInfo, _ in
+        let visited = traverse(
+            from: window,
+            maxDepth: 40,
+            maxNodes: 320,
+            timeBudget: 0.3,
+            visibleRect: visibleRect(of: window)
+        ) { _, elementInfo, _ in
             switch elementInfo.role {
             case "AXStaticText", "AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "AXWindow":
                 let value = elementInfo.value.isEmpty ? elementInfo.label : elementInfo.value
@@ -325,15 +470,21 @@ final class AccessibilityService {
         return "\(visited)#\(Self.fnv1a(parts.joined(separator: "|")))"
     }
 
-    /// Compact Accessibility outline for the model: labelled controls with
-    /// coordinates in screenshot pixels plus visible static text values.
-    func contextSummary(mapping: CoordinateMapping, maxChars: Int = 1400) -> String? {
-        guard isTrusted, let window = focusedWindow() else { return nil }
+    /// Compact Accessibility outline for the model: app / window / URL /
+    /// focused-field header, then visible controls and text in document order
+    /// with coordinates in screenshot pixels. Open menus are listed first.
+    func contextSummary(mapping: CoordinateMapping, maxChars: Int = 4200) -> String? {
+        guard isTrusted, let pid = targetPID, pid != ownPID else { return nil }
+        enableWebAccessibility(pid: pid)
+        let app = AXUIElementCreateApplication(pid)
+        let window = focusedWindow()
+        var header: [String] = []
         var lines: [String] = []
-        var texts: [String] = []
         var seen = Set<String>()
+        var seenTexts = Set<String>()
         var total = 0
         var truncated = false
+        var pageURL = ""
 
         func appendLine(_ line: String) {
             if total + line.count + 1 > maxChars {
@@ -344,43 +495,88 @@ final class AccessibilityService {
             total += line.count + 1
         }
 
-        _ = traverse(from: window, maxDepth: 8, maxNodes: 200) { _, elementInfo, _ in
-            guard !truncated || texts.count < 10 else { return }
-            let frame = elementInfo.frame
-            let mappedPoint: CGPoint? = frame.flatMap {
-                let center = CGPoint(x: $0.midX, y: $0.midY)
-                return Self.screenshotPoint(for: center, mapping: mapping)
+        func visit(_ elementInfo: AXElementInfo) {
+            if elementInfo.role == "AXWebArea", pageURL.isEmpty, !elementInfo.url.isEmpty {
+                pageURL = elementInfo.url
             }
-            if elementInfo.role == "AXStaticText" {
-                let text = Self.clean(elementInfo.value.isEmpty ? elementInfo.label : elementInfo.value, limit: 70)
-                if !text.isEmpty, !texts.contains(text), texts.count < 10 {
-                    texts.append(text)
-                }
+            guard !truncated else { return }
+            let frame = elementInfo.frame
+            if let frame, frame.width < 2 || frame.height < 2 { return }
+            guard let mappedPoint = frame.flatMap({
+                Self.screenshotPoint(for: CGPoint(x: $0.midX, y: $0.midY), mapping: mapping)
+            }) else { return }
+            let x = Int(mappedPoint.x.rounded())
+            let y = Int(mappedPoint.y.rounded())
+
+            if elementInfo.role == "AXStaticText" || elementInfo.role == "AXHeading" {
+                let text = Self.clean(elementInfo.value.isEmpty ? elementInfo.label : elementInfo.value, limit: 90)
+                guard !text.isEmpty, !seenTexts.contains(text) else { return }
+                seenTexts.insert(text)
+                appendLine("- Text \"\(text)\" at (\(x), \(y))")
+                return
+            }
+            if elementInfo.role == "AXImage" {
+                let label = Self.clean(elementInfo.description.isEmpty ? elementInfo.title : elementInfo.description, limit: 48)
+                guard !label.isEmpty else { return }
+                appendLine("- Image \"\(label)\" at (\(x), \(y))")
                 return
             }
             guard Self.outlineRoles.contains(elementInfo.role) else { return }
-            let label = Self.clean(elementInfo.label, limit: 40)
-            if elementInfo.role == "AXButton" || elementInfo.role == "AXCheckBox" || elementInfo.role == "AXRadioButton" || elementInfo.role == "AXPopUpButton" || elementInfo.role == "AXMenuButton" || elementInfo.role == "AXLink" || elementInfo.role == "AXTab" {
-                guard !label.isEmpty else { return }
+            let label = Self.clean(elementInfo.label, limit: 60)
+            let isEditable = Self.editableRoles.contains(elementInfo.role)
+            if !isEditable, elementInfo.role != "AXSlider", label.isEmpty { return }
+            var detail = label.isEmpty ? "\"\"" : "\"\(label)\""
+            if isEditable, !elementInfo.value.isEmpty, elementInfo.value != elementInfo.label {
+                detail += " value=\"\(Self.clean(elementInfo.value, limit: 160))\""
+            } else if elementInfo.role == "AXCheckBox" || elementInfo.role == "AXRadioButton" || elementInfo.role == "AXSlider" {
+                if !elementInfo.value.isEmpty { detail += " value=\(Self.clean(elementInfo.value, limit: 20))" }
             }
-            guard let mappedPoint else { return }
-            let x = Int(mappedPoint.x.rounded())
-            let y = Int(mappedPoint.y.rounded())
-            let key = "\(elementInfo.role)|\(label)|\(x)|\(y)"
+            if !elementInfo.enabled { detail += " disabled" }
+            let key = "\(elementInfo.role)|\(detail)|\(x)|\(y)"
             guard !seen.contains(key) else { return }
             seen.insert(key)
+            // The label text inside a button/link is not repeated as Text.
+            seenTexts.insert(Self.clean(elementInfo.label, limit: 90))
             let kind = elementInfo.role.replacingOccurrences(of: "AX", with: "")
-            let labelPart = label.isEmpty ? "\"\"" : "\"\(label)\""
-            appendLine("- \(kind) \(labelPart) at (\(x), \(y))")
+            appendLine("- \(kind) \(detail) at (\(x), \(y))")
+        }
+
+        // Open context / pop-up menus live under the application element,
+        // not the window.
+        for child in children(of: app) where string(child, kAXRoleAttribute as CFString) == "AXMenu" {
+            appendLine("Open menu:")
+            _ = traverse(from: child, maxDepth: 3, maxNodes: 80, timeBudget: 0.08) { _, elementInfo, _ in
+                visit(elementInfo)
+            }
+        }
+
+        if let window {
+            let rect = visibleRect(of: window)
+            _ = traverse(from: window, maxDepth: 48, maxNodes: 900, timeBudget: 0.35, visibleRect: rect) { _, elementInfo, _ in
+                visit(elementInfo)
+            }
         }
         if truncated {
-            lines.append("- …")
+            lines.append("- … (outline truncated; use the screenshot for the rest)")
         }
-        if !texts.isEmpty {
-            appendLine("Visible text: " + texts.map { "\"\($0)\"" }.joined(separator: " | "))
+
+        let appName = NSRunningApplication(processIdentifier: pid)?.localizedName ?? "unknown app"
+        let windowTitle = window.map { Self.clean(string($0, kAXTitleAttribute as CFString), limit: 120) } ?? ""
+        header.append("App: \(appName)" + (windowTitle.isEmpty ? "" : " — window \"\(windowTitle)\""))
+        if !pageURL.isEmpty {
+            header.append("URL: \(Self.clean(pageURL, limit: 200))")
         }
-        guard !lines.isEmpty else { return nil }
-        return lines.joined(separator: "\n")
+        if let focused = focusedElement(), pid == self.pid(of: focused) {
+            let focusedInfo = info(of: focused)
+            if Self.editableRoles.contains(focusedInfo.role) {
+                let label = Self.clean(focusedInfo.label, limit: 60)
+                header.append("Keyboard focus: \(focusedInfo.role.replacingOccurrences(of: "AX", with: "")) \"\(label)\"")
+            }
+        }
+        if window == nil {
+            header.append("(no window is open in this app)")
+        }
+        return (header + lines).joined(separator: "\n")
     }
 
     // MARK: Helpers

@@ -2,7 +2,7 @@ import SwiftUI
 
 struct GlassComposerView: View {
     @ObservedObject var model: AppModel
-    @State private var editorHeight: CGFloat = 30
+    @State private var editorHeight: CGFloat = 24
 
     private var isExpanded: Bool { model.composer.form == .expanded }
     private var isWorking: Bool { model.isWorking }
@@ -39,37 +39,42 @@ struct GlassComposerView: View {
 
                 trailingControls(compact: true)
             }
-            .padding(.leading, 28)
-            .padding(.trailing, 12)
-            .frame(height: 64)
+            .padding(.leading, 20)
+            .padding(.trailing, 8)
+            .frame(height: SkyMetrics.capsuleHeight)
         }
     }
 
     // MARK: Expanded editor capsule
 
+    private static let singleLineHeight: CGFloat = 24
+
+    private var isMultiline: Bool { editorHeight > Self.singleLineHeight + 4 }
+
     private var expandedComposer: some View {
-        GlassCapsule(tint: tintForSurface) {
-            HStack(alignment: editorHeight > 44 ? .bottom : .center, spacing: 8) {
+        GlassCapsule(tint: tintForSurface, cornerRadius: isMultiline ? 22 : nil) {
+            HStack(alignment: isMultiline ? .bottom : .center, spacing: 6) {
                 ComposerTextView(
                     text: $model.composer.text,
                     height: $editorHeight,
-                    placeholder: "SkyAgent",
+                    placeholder: "Ask SkyAgent to do anything…",
                     focusRequest: model.focusRequest,
-                    fontSize: 22,
-                    maxHeight: 132,
+                    fontSize: SkyTypography.composerInputSize,
+                    minHeight: Self.singleLineHeight,
+                    maxHeight: 140,
                     onSubmit: { model.handleComposerAction(.returnPressed) },
                     onEscape: { model.handleComposerAction(.escapePressed) }
                 )
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .frame(height: max(30, editorHeight))
-                .padding(.vertical, 2)
+                .frame(height: max(Self.singleLineHeight, editorHeight))
+                .clipped()
 
                 trailingControls(compact: false)
             }
-            .padding(.leading, 28)
-            .padding(.trailing, 16)
-            .padding(.vertical, isWorking ? 11 : 15)
-            .frame(minHeight: 64)
+            .padding(.leading, 20)
+            .padding(.trailing, 8)
+            .padding(.vertical, isMultiline ? 10 : 7)
+            .frame(minHeight: SkyMetrics.capsuleHeight)
         }
     }
 
@@ -77,18 +82,9 @@ struct GlassComposerView: View {
 
     @ViewBuilder
     private func trailingControls(compact: Bool) -> some View {
-        HStack(spacing: compact ? 6 : 5) {
-            if !compact {
-                ReasoningMenu(model: model, compact: false)
-            } else if model.isHovered && !isWorking {
+        HStack(spacing: 2) {
+            if !compact || (model.isHovered && !isWorking) {
                 ReasoningMenu(model: model, compact: true)
-            }
-
-            if model.isHovered && !model.isWorking && !compact {
-                HoverCloseButton {
-                    model.handleComposerAction(.closePressed)
-                }
-                .transition(.opacity.combined(with: .scale(scale: 0.9)))
             }
 
             microphoneButton(compact: compact)
@@ -124,7 +120,7 @@ struct GlassComposerView: View {
         ComposerIconButton(
             tooltip: tooltip,
             isActive: status == .listening || status == .starting,
-            size: compact ? 36 : 38
+            size: 32
         ) {
             model.handleComposerAction(.toggleVoice)
         } icon: {
@@ -137,10 +133,10 @@ struct GlassComposerView: View {
                 if status == .listening {
                     WaveformGlyph(level: model.speechLevel, active: model.isSpeaking)
                 } else {
-                    SkyIcon(assetName: "composer-mic-muted", fallbackSymbol: "mic.slash.fill", size: 17)
+                    SkyIcon(assetName: "composer-mic-muted", fallbackSymbol: "mic.slash.fill", size: 15)
                 }
             } else {
-                SkyIcon(assetName: "composer-mic", fallbackSymbol: "mic.fill", size: 19)
+                SkyIcon(assetName: "composer-mic", fallbackSymbol: "mic.fill", size: 16)
             }
         }
     }
@@ -148,8 +144,12 @@ struct GlassComposerView: View {
     // MARK: Content
 
     private var collapsedText: String {
-        if !model.composer.text.isEmpty {
-            return model.composer.text
+        let draft = model.composer.text
+            .split(whereSeparator: \.isNewline)
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespaces)
+        if !draft.isEmpty {
+            return draft
         }
         return "SkyAgent"
     }

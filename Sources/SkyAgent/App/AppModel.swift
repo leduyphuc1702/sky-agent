@@ -45,6 +45,7 @@ final class AppModel: ObservableObject {
     @Published var logs: [LogEntry] = []
     @Published var tasks: [TaskItem] = []
     @Published var takeoverPhase: TakeoverPhase = .idle
+    @Published var launcherShortcutAvailable = true
 
     // MARK: Window callbacks (wired by AppDelegate)
 
@@ -232,15 +233,13 @@ final class AppModel: ObservableObject {
     }
 
     private func registerHotKeys() {
-        hotKeys.register(
-            id: GlobalHotKeyCenter.HotKey.launcherID,
-            keyCode: GlobalHotKeyCenter.HotKey.launcherKeyCode,
-            modifiers: GlobalHotKeyCenter.HotKey.launcherModifiers
-        ) { [weak self] in
-            Task { @MainActor in
-                self?.toggleComposerFromShortcut()
+        settings.$launcherShortcut
+            .removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] label in
+                self?.registerLauncherHotKey(LauncherShortcut.named(label))
             }
-        }
+            .store(in: &cancellables)
 
         hotKeys.register(
             id: GlobalHotKeyCenter.HotKey.stopID,
@@ -250,6 +249,22 @@ final class AppModel: ObservableObject {
             Task { @MainActor in
                 self?.stopAndHide(reason: "Stop shortcut pressed")
             }
+        }
+    }
+
+    private func registerLauncherHotKey(_ shortcut: LauncherShortcut) {
+        let ok = hotKeys.register(
+            id: GlobalHotKeyCenter.HotKey.launcherID,
+            keyCode: shortcut.keyCode,
+            modifiers: shortcut.modifiers
+        ) { [weak self] in
+            Task { @MainActor in
+                self?.toggleComposerFromShortcut()
+            }
+        }
+        launcherShortcutAvailable = ok
+        if !ok {
+            appendLog(.client, "Launcher shortcut \(shortcut.label) is taken by another app.")
         }
     }
 
@@ -319,6 +334,15 @@ final class AppModel: ObservableObject {
             handleEscape()
         case .closePressed:
             handleClose()
+        }
+    }
+
+    /// The composer lost keyboard focus (the user clicked elsewhere): shrink
+    /// the editor back to the pill, keeping any draft text.
+    func composerLostFocus() {
+        guard composer.form == .expanded, !isWorking, composer.voiceInput.status == .off else { return }
+        withAnimation(SkyMotion.glassMorph) {
+            composer.form = .collapsed
         }
     }
 
@@ -868,6 +892,42 @@ final class AppModel: ObservableObject {
         logs.append(LogEntry(channel: channel, text: text))
         if logs.count > 200 {
             logs.removeFirst(logs.count - 200)
+        }
+        Self.fileLog.write(channel: channel.rawValue, text: text)
+    }
+
+    private static let fileLog = AgentFileLog()
+}
+
+/// Mirrors the connection log to ~/Library/Logs/SkyAgent/agent.log so real
+/// runs can be inspected after the fact.
+final class AgentFileLog: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "app.skyagent.filelog")
+    private let handle: FileHandle?
+    private let formatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
+        return formatter
+    }()
+
+    init() {
+        let directory = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Logs/SkyAgent", isDirectory: true)
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let url = directory.appendingPathComponent("agent.log")
+        if !FileManager.default.fileExists(atPath: url.path) {
+            FileManager.default.createFile(atPath: url.path, contents: nil)
+        }
+        handle = try? FileHandle(forWritingTo: url)
+        _ = try? handle?.seekToEnd()
+    }
+
+    func write(channel: String, text: String) {
+        let line = "\(formatter.string(from: Date())) [\(channel)] \(text.replacingOccurrences(of: "\n", with: " | "))\n"
+        queue.async { [handle] in
+            if let data = line.data(using: .utf8) {
+                try? handle?.write(contentsOf: data)
+            }
         }
     }
 }

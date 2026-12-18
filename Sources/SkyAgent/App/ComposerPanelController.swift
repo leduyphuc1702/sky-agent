@@ -23,6 +23,7 @@ final class ComposerPanelController {
     private var cancellables = Set<AnyCancellable>()
     private var screenObserver: NSObjectProtocol?
     private var frameObserver: NSObjectProtocol?
+    private var resignKeyObserver: NSObjectProtocol?
 
     /// Transparent margin around the glass capsule so soft shadows are not clipped.
     private let shadowPadding: CGFloat = 20
@@ -95,6 +96,17 @@ final class ComposerPanelController {
             }
         }
 
+        // Clicking anywhere outside the composer shrinks it back to the pill.
+        resignKeyObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didResignKeyNotification,
+            object: panel,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.model.composerLostFocus()
+            }
+        }
+
         model.settings.$composerTopOffset
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
@@ -119,6 +131,9 @@ final class ComposerPanelController {
         }
         if let frameObserver {
             NotificationCenter.default.removeObserver(frameObserver)
+        }
+        if let resignKeyObserver {
+            NotificationCenter.default.removeObserver(resignKeyObserver)
         }
     }
 

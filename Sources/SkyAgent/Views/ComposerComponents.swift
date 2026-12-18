@@ -36,6 +36,7 @@ struct ComposerTextView: NSViewRepresentable {
     var placeholder: String
     var focusRequest: Int
     var fontSize: CGFloat = 22
+    var minHeight: CGFloat = 30
     var maxHeight: CGFloat = 140
     var onSubmit: () -> Void
     var onEscape: () -> Void
@@ -73,6 +74,7 @@ struct ComposerTextView: NSViewRepresentable {
         textView.insertionPointColor = SkyColor.accentLight
         textView.onSubmit = onSubmit
         textView.onEscape = onEscape
+        textView.currentPlaceholder = placeholder
         textView.setContentHuggingPriority(.defaultLow, for: .horizontal)
         context.coordinator.textView = textView
         scrollView.documentView = textView
@@ -84,7 +86,10 @@ struct ComposerTextView: NSViewRepresentable {
         context.coordinator.parent = self
         textView.onSubmit = onSubmit
         textView.onEscape = onEscape
-        textView.font = NSFont.systemFont(ofSize: fontSize, weight: .regular)
+        textView.currentPlaceholder = placeholder
+        if textView.font?.pointSize != fontSize {
+            textView.font = NSFont.systemFont(ofSize: fontSize, weight: .regular)
+        }
         textView.insertionPointColor = SkyColor.accentLight
 
         if textView.string != text {
@@ -125,6 +130,7 @@ struct ComposerTextView: NSViewRepresentable {
                 parent.text = textView.string
             }
             recalculateHeight()
+            textView.scrollRangeToVisible(textView.selectedRange())
         }
 
         func recalculateHeight() {
@@ -133,7 +139,7 @@ struct ComposerTextView: NSViewRepresentable {
             }
             layoutManager.ensureLayout(for: container)
             let used = layoutManager.usedRect(for: container)
-            let proposed = max(30, min(parent.maxHeight, ceil(used.height) + 4))
+            let proposed = max(parent.minHeight, min(parent.maxHeight, ceil(used.height) + 4))
             if abs(proposed - parent.height) > 0.5 {
                 DispatchQueue.main.async { [parent] in
                     if abs(parent.height - proposed) > 0.5 {
@@ -148,7 +154,9 @@ struct ComposerTextView: NSViewRepresentable {
 final class ComposerNSTextView: NSTextView {
     var onSubmit: (() -> Void)?
     var onEscape: (() -> Void)?
-    private var currentPlaceholder: String = ""
+    var currentPlaceholder: String = "" {
+        didSet { if oldValue != currentPlaceholder { needsDisplay = true } }
+    }
 
     override func keyDown(with event: NSEvent) {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
@@ -175,10 +183,10 @@ final class ComposerNSTextView: NSTextView {
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
         guard string.isEmpty else { return }
-        let placeholder = "SkyAgent" as NSString
+        let placeholder = (currentPlaceholder.isEmpty ? "SkyAgent" : currentPlaceholder) as NSString
         let attributes: [NSAttributedString.Key: Any] = [
-            .font: font ?? NSFont.systemFont(ofSize: 22),
-            .foregroundColor: NSColor.white.withAlphaComponent(0.86)
+            .font: font ?? NSFont.systemFont(ofSize: 17),
+            .foregroundColor: NSColor.white.withAlphaComponent(0.5)
         ]
         placeholder.draw(at: NSPoint(x: 0, y: textContainerInset.height), withAttributes: attributes)
     }
@@ -374,25 +382,3 @@ struct ReasoningMenu: View {
     }
 }
 
-// MARK: - Hover close
-
-struct HoverCloseButton: View {
-    var action: () -> Void
-    @State private var hovered = false
-
-    var body: some View {
-        Button(action: action) {
-            SkyIcon(assetName: "composer-dismiss", fallbackSymbol: "xmark", size: 13)
-                .foregroundStyle(Color.white.opacity(0.9))
-                .frame(width: 26, height: 26)
-                .background {
-                    Circle().fill(Color.white.opacity(hovered ? 0.22 : 0.12))
-                }
-                .overlay(Circle().strokeBorder(Color.white.opacity(0.18), lineWidth: 0.8))
-        }
-        .buttonStyle(.plain)
-        .onHover { hovered = $0 }
-        .help("Close")
-        .accessibilityLabel("Close")
-    }
-}

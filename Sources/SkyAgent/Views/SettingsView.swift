@@ -88,19 +88,22 @@ struct SettingsView: View {
 
 struct GeneralSettingsPane: View {
     @ObservedObject var model: AppModel
+    @ObservedObject private var settings = SettingsStore.shared
     @AppStorage("skydive.composerTopOffset") private var composerTopOffset = 12.0
     @AppStorage("keepSessionWhenComposerHidden") private var keepSession = true
 
     var body: some View {
         Form {
             Section {
-                HStack {
-                    Text("Open SkyAgent")
-                    Spacer()
-                    HStack(spacing: 5) {
-                        KeycapView(text: "⌥")
-                        KeycapView(text: "Space")
+                Picker("Open SkyAgent", selection: $settings.launcherShortcut) {
+                    ForEach(LauncherShortcut.presets) { shortcut in
+                        Text(shortcut.keycaps.joined(separator: " ")).tag(shortcut.label)
                     }
+                }
+                if !model.launcherShortcutAvailable {
+                    Label("This shortcut is used by another app. Pick a different one.", systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                        .font(.callout)
                 }
                 HStack {
                     Text("Stop SkyAgent")
@@ -114,7 +117,7 @@ struct GeneralSettingsPane: View {
             } header: {
                 Text("Shortcuts")
             } footer: {
-                Text("You can change this shortcut later in settings.")
+                Text("Shortcuts work in any app. ⌘Space is reserved for Spotlight. SkyAgent is also in the menu bar.")
                     .foregroundStyle(.secondary)
             }
 

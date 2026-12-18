@@ -13,6 +13,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var logWindow: NSWindow?
     private var feedbackWindow: NSWindow?
 
+    private var statusItem: NSStatusItem?
+    private var statusLineItem: NSMenuItem?
+    private var statusStopItem: NSMenuItem?
+    private var statusResumeItem: NSMenuItem?
+    /// "New Request" items whose key equivalent mirrors the launcher shortcut.
+    private var newRequestItems: [NSMenuItem] = []
+
     private var cancellables = Set<AnyCancellable>()
     private var keyMonitor: Any?
 
@@ -56,6 +63,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .store(in: &cancellables)
 
         buildMenu()
+        installStatusItem()
         installKeyMonitor()
         model.bootstrap()
         Task {
@@ -89,6 +97,85 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return image
         }
         return NSApp.applicationIconImage
+    }
+
+    // MARK: Status item
+
+    private func installStatusItem() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        if let button = item.button {
+            let image = SkyResources.markImage() ?? NSImage(systemSymbolName: "play.circle", accessibilityDescription: nil)
+            image?.size = NSSize(width: 16, height: 16)
+            image?.isTemplate = true
+            button.image = image
+            button.toolTip = "SkyAgent"
+            button.setAccessibilityLabel("SkyAgent")
+        }
+
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        let statusLine = NSMenuItem(title: "Ready", action: nil, keyEquivalent: "")
+        statusLine.isEnabled = false
+        menu.addItem(statusLine)
+        menu.addItem(.separator())
+        newRequestItems.append(add(menu, "New Request", #selector(showComposerAction), key: " ", mods: [.option]))
+        let stop = add(menu, "Stop SkyAgent", #selector(stopSkyAgentAction), key: ".", mods: [.command, .shift])
+        stop.isEnabled = false
+        let resume = add(menu, "Resume Now", #selector(resumeNowAction), key: "")
+        resume.isEnabled = false
+        menu.addItem(.separator())
+        add(menu, "Notes", #selector(openNotes), key: "")
+        add(menu, "Connection Log", #selector(openConnectionLog), key: "")
+        add(menu, "Settings…", #selector(openSettings), key: ",")
+        menu.addItem(.separator())
+        addStandard(menu, "Quit SkyAgent", #selector(NSApplication.terminate(_:)), key: "q")
+        item.menu = menu
+
+        statusItem = item
+        statusLineItem = statusLine
+        statusStopItem = stop
+        statusResumeItem = resume
+
+        model.$isWorking
+            .combineLatest(model.$activityTitle, model.$takeoverPhase)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] working, title, takeover in
+                self?.updateStatusItem(working: working, title: title, takeover: takeover)
+            }
+            .store(in: &cancellables)
+
+        model.settings.$launcherShortcut
+            .receive(on: RunLoop.main)
+            .sink { [weak self] label in
+                let shortcut = LauncherShortcut.named(label)
+                let key = shortcut.keycaps.last == "Space" ? " " : (shortcut.keycaps.last ?? " ").lowercased()
+                var mods: NSEvent.ModifierFlags = []
+                if shortcut.keycaps.contains("⌘") { mods.insert(.command) }
+                if shortcut.keycaps.contains("⌥") { mods.insert(.option) }
+                if shortcut.keycaps.contains("⌃") { mods.insert(.control) }
+                if shortcut.keycaps.contains("⇧") { mods.insert(.shift) }
+                for item in self?.newRequestItems ?? [] {
+                    item.keyEquivalent = key
+                    item.keyEquivalentModifierMask = mods
+                }
+            }
+            .store(in: &cancellables)
+    }
+
+    private func updateStatusItem(working: Bool, title: String?, takeover: TakeoverPhase) {
+        let line: String
+        if takeover.isWaitingForUser {
+            line = "Paused — \(takeover.debugName)"
+        } else if working {
+            line = title.map { "Working — \($0)" } ?? "Working…"
+        } else {
+            line = "Ready"
+        }
+        statusLineItem?.title = line
+        statusStopItem?.isEnabled = working
+        statusResumeItem?.isEnabled = takeover.isWaitingForUser
+        statusItem?.button?.contentTintColor = working ? .controlAccentColor : nil
+        statusItem?.button?.toolTip = "SkyAgent — \(line)"
     }
 
     // MARK: Key monitor
@@ -302,6 +389,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let fileMenu = NSMenu(title: "File")
         let newRequest = add(fileMenu, "New Request", #selector(showComposerAction), key: " ", mods: [.option])
         newRequest.target = self
+        newRequestItems.append(newRequest)
         let stopItem = add(fileMenu, "Stop SkyAgent", #selector(stopSkyAgentAction), key: ".", mods: [.command, .shift])
         stopItem.target = self
         fileMenu.addItem(.separator())

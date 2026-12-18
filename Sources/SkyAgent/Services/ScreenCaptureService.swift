@@ -24,6 +24,8 @@ final class ScreenCaptureService {
 
     static let targetWidth: CGFloat = 1280
 
+    private var cachedContent: (content: SCShareableContent, at: Date, displayID: CGDirectDisplayID, hasOwnApp: Bool)?
+
     /// Coordinate mapping the primary display capture will produce, computed
     /// without touching ScreenCaptureKit so AX outline extraction can overlap
     /// the capture call.
@@ -96,9 +98,23 @@ final class ScreenCaptureService {
         }
 
         do {
-            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
             let mainID = CGMainDisplayID()
+            // Enumerating shareable content costs tens of milliseconds per
+            // turn. Excluding SkyAgent by application (not by window) stays
+            // correct for windows created later, so the content can be reused.
+            let content: SCShareableContent
+            if let cached = cachedContent,
+               Date().timeIntervalSince(cached.at) < 20,
+               cached.displayID == mainID,
+               !excludingOwnWindows || cached.hasOwnApp {
+                content = cached.content
+            } else {
+                content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                let hasOwnApp = content.applications.contains { $0.processID == getpid() }
+                cachedContent = (content, Date(), mainID, hasOwnApp)
+            }
             guard let display = content.displays.first(where: { $0.displayID == mainID }) ?? content.displays.first else {
+                cachedContent = nil
                 throw CaptureError.noDisplay
             }
 
@@ -107,19 +123,18 @@ final class ScreenCaptureService {
             let aspect = bounds.height / max(bounds.width, 1)
             let height = max(2, Int((CGFloat(width) * aspect).rounded()))
 
-            var excludedWindows: [SCWindow] = []
+            var excludedApps: [SCRunningApplication] = []
             if excludingOwnWindows {
                 let ownBundle = Bundle.main.bundleIdentifier
                 let ownPID = getpid()
-                excludedWindows = content.windows.filter { window in
-                    guard let app = window.owningApplication else { return false }
+                excludedApps = content.applications.filter { app in
                     if app.processID == ownPID { return true }
                     if let ownBundle, app.bundleIdentifier == ownBundle { return true }
                     return false
                 }
             }
 
-            let filter = SCContentFilter(display: display, excludingWindows: excludedWindows)
+            let filter = SCContentFilter(display: display, excludingApplications: excludedApps, exceptingWindows: [])
             let configuration = SCStreamConfiguration()
             configuration.width = width
             configuration.height = height
@@ -145,6 +160,7 @@ final class ScreenCaptureService {
         } catch let error as CaptureError {
             throw error
         } catch {
+            cachedContent = nil
             throw CaptureError.captureFailed(error.localizedDescription)
         }
     }

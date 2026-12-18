@@ -13,6 +13,14 @@ enum SkyAgentMain {
             HarnessRunner.runAXState()
             return
         }
+        if HarnessRunner.shouldRunAXOutline(arguments: arguments) {
+            HarnessRunner.runAXOutline(arguments: arguments)
+            return
+        }
+        if HarnessRunner.shouldRunComposerLayout(arguments: arguments) {
+            HarnessRunner.runComposerLayout()
+            return
+        }
         if HarnessRunner.shouldRunSwarm(arguments: arguments) {
             HarnessRunner.runSwarm(arguments: arguments)
             return

@@ -40,7 +40,7 @@ struct PracticeStepView: View {
                     Image(systemName: completed ? "checkmark.circle.fill" : "cursorarrow.click.2")
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(completed ? Color(red: 0.12, green: 0.65, blue: 0.40) : Color.skyAccent)
-                    Text(completed ? "Nice work. SkyAgent can take it from here." : "Try it yourself: click inside the window to see SkyAgent work.")
+                    Text(completed ? "That’s the idea. Give SkyAgent a real task with ⌥Space." : "Preview: click inside the window to see the kind of result SkyAgent produces.")
                         .font(.system(size: 13.5, weight: .medium))
                         .foregroundStyle(Color.skyInkSecondary)
                 }

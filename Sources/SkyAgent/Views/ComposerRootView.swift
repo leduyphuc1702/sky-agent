@@ -11,10 +11,15 @@ struct ComposerRootView: View {
         case .expanded: base = SkyMetrics.expandedWidth
         case .orb: base = SkyMetrics.orbWidth
         }
+        let width: CGFloat
         if let notice = model.notice, notice.actionTitle != nil, model.composer.form != .expanded {
-            return max(base, 640)
+            width = max(base, 520)
+        } else {
+            width = base
         }
-        return base
+        // Stay proportionate on small displays.
+        let screenWidth = NSScreen.main?.visibleFrame.width ?? 1440
+        return min(width, max(SkyMetrics.orbWidth, screenWidth * 0.46))
     }
 
     private var showsPlatter: Bool {
@@ -44,6 +49,9 @@ struct ComposerRootView: View {
             }
         }
         .frame(width: contentWidth)
+        // Size to the content's ideal height, not the panel's current height;
+        // otherwise a growing editor overflows a panel that never grows.
+        .fixedSize(horizontal: false, vertical: true)
         .animation(SkyMotion.glassMorph, value: model.composer.form)
         .animation(SkyMotion.platter, value: model.activityTitle)
         .animation(SkyMotion.notice, value: model.notice)

@@ -79,7 +79,8 @@ enum SkyTypography {
     static let body = Font.system(size: 15, weight: .regular, design: .default)
     static let callout = Font.system(size: 13, weight: .regular, design: .default)
     static let caption = Font.system(size: 11.5, weight: .medium, design: .default)
-    static let composerInput = Font.system(size: 22, weight: .regular, design: .default)
+    static let composerInputSize: CGFloat = 17
+    static let composerInput = Font.system(size: composerInputSize, weight: .regular, design: .default)
     static let platter = Font.system(size: 15, weight: .regular, design: .default)
     static let button = Font.system(size: 14, weight: .semibold, design: .default)
 }
@@ -98,10 +99,10 @@ enum SkyMotion {
 
 enum SkyMetrics {
     static let composerTopOffset: CGFloat = 12
-    static let collapsedWidth: CGFloat = 560
-    static let expandedWidth: CGFloat = 760
+    static let collapsedWidth: CGFloat = 400
+    static let expandedWidth: CGFloat = 580
     static let orbWidth: CGFloat = 360
-    static let capsuleHeight: CGFloat = 68
+    static let capsuleHeight: CGFloat = 48
     static let horizontalPadding: CGFloat = 24
     static let panelHorizontalMargin: CGFloat = 24
     static let platterGap: CGFloat = 10
@@ -114,14 +115,25 @@ struct GlassCapsule<Content: View>: View {
     var tint: Color = Color.skyAccent.opacity(0.22)
     var interactive: Bool = true
     var showsRim: Bool = true
+    /// nil keeps the capsule; multi-line content uses a rounded rectangle so
+    /// text never runs into the semicircular ends.
+    var cornerRadius: CGFloat? = nil
     @ViewBuilder var content: () -> Content
 
     var body: some View {
+        if let cornerRadius {
+            surface(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        } else {
+            surface(Capsule())
+        }
+    }
+
+    private func surface<S: InsettableShape>(_ shape: S) -> some View {
         content()
-            .glassEffect(.regular.tint(tint).interactive(interactive), in: Capsule())
+            .glassEffect(.regular.tint(tint).interactive(interactive), in: shape)
             .overlay {
                 if showsRim {
-                    Capsule()
+                    shape
                         .strokeBorder(
                             LinearGradient(
                                 colors: [
@@ -140,7 +152,7 @@ struct GlassCapsule<Content: View>: View {
             }
             .overlay {
                 if showsRim {
-                    Capsule()
+                    shape
                         .inset(by: 1.6)
                         .strokeBorder(
                             LinearGradient(
